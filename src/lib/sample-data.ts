@@ -1,4 +1,7 @@
-﻿export const flights = [
+﻿import { GALLEY_STOCK_DEFS } from "@/lib/galley-catalog";
+import { findInventoryRow, lotIsBlocked, type LotStatus } from "@/lib/inventory-store";
+
+export const flights = [
   { id: "BS-101", flight: "BS-101", sector: "DAC-CGP", aircraft: "ATR 72-600", dep: "08:30", arr: "09:30", pax: 68, adult: 60, child: 6, infant: 2, crew: 4, type: "Domestic", window: "Breakfast", duration: "1h 0m", status: "Scheduled" },
   { id: "BS-203", flight: "BS-203", sector: "DAC-DXB", aircraft: "B737-800", dep: "12:15", arr: "16:45", pax: 168, adult: 150, child: 14, infant: 4, crew: 8, type: "International", window: "Lunch", duration: "4h 30m", status: "Boarding" },
   { id: "BS-307", flight: "BS-307", sector: "DAC-KUL", aircraft: "A330-300", dep: "23:50", arr: "06:20", pax: 282, adult: 260, child: 18, infant: 4, crew: 12, type: "International", window: "Dinner", duration: "5h 30m", status: "Scheduled" },
@@ -25,6 +28,15 @@ export type BatchLot = {
   receivedOn: string;
   /** Bin / rack / shelf location inside the warehouse. */
   binLocation?: string;
+  /**
+   * Held-for-QC state. Absent means Unrestricted, so every lot that predates
+   * this field stays consumable. A Blocked lot still counts as on-hand stock
+   * and still carries value — it is simply not allocatable. See
+   * lib/inventory-store.ts.
+   */
+  status?: LotStatus;
+  blockedReason?: string;
+  blockedAt?: string;
 };
 
 /** Allocation method: FEFO uses expiry, FIFO uses receipt date. */
@@ -35,6 +47,7 @@ export type InventoryItem = {
   name: string;
   category: string;
   uom: string;
+  /** ON HAND — includes anything held for QC. Availability is stock − blocked. */
   stock: number;
   reorder: number;
   batch: string;
@@ -42,6 +55,13 @@ export type InventoryItem = {
   storage: string;
   status: "OK" | "Low" | "Critical";
   batches: BatchLot[];
+  /**
+   * Held quantity for SINGLE (non-batch) items, which have no lot to flag. It
+   * holds a quantity, not an identity — nothing records which units are bad, so
+   * the store has to segregate them physically.
+   */
+  blockedQty?: number;
+  blockedReason?: string;
 };
 
 /** Build an inventory row from a list of batches; derives stock + earliest-expiry fields. */
@@ -197,6 +217,19 @@ export function getAllocationMethodForMaster(masterId: string): AllocationMethod
   return master?.allocationMethod ?? "FEFO";
 }
 
+/** The user's allocation CHOICE for a master — "Auto" when no explicit FEFO/FIFO
+ *  override is set (the item follows the system's smart default). */
+export function getAllocationChoiceForMaster(masterId: string): "Auto" | AllocationMethod {
+  return allocationOverrides.has(masterId) ? allocationOverrides.get(masterId)! : "Auto";
+}
+
+/** Clear an explicit override, returning the item to Auto (smart default). */
+export function clearAllocationOverride(masterId: string): void {
+  if (!allocationOverrides.has(masterId)) return;
+  allocationOverrides.delete(masterId);
+  notify();
+}
+
 /** Whether an Item Profile master is tracked by batch/lot. Defaults true. */
 export function isBatchTrackedForMaster(masterId: string): boolean {
   if (batchTrackedOverrides.has(masterId)) return batchTrackedOverrides.get(masterId)!;
@@ -206,6 +239,9 @@ export function isBatchTrackedForMaster(masterId: string): boolean {
 
 /** Whether an inventory row's underlying master is tracked by batch. */
 export function isBatchTrackedForInventory(inventoryId: string): boolean {
+  // Airline consumables (galley store, CNS-###) are pooled single stock —
+  // they carry no lot ladder, so never show them as batch-tracked.
+  if (inventoryId.startsWith("CNS-")) return false;
   const master = resolveMasterForInventory(inventoryId);
   if (!master) return true; // orphan rows default to batch-tracked
   if (batchTrackedOverrides.has(master.id)) return batchTrackedOverrides.get(master.id)!;
@@ -252,12 +288,29 @@ export function toPrimaryQtyByName(itemName: string, qty: number, uom: string): 
   return toPrimaryQty(master.id, qty, uom);
 }
 
-/** Batches sorted by the item's allocation method (FEFO = expiry asc, FIFO = receivedOn asc). */
+/**
+ * Every lot on an item, live: the persisted stock master if it has been written,
+ * else the seed. Lots produced or received at runtime only exist in the former.
+ */
+export function getAllBatches(itemId: string): BatchLot[] {
+  const persisted = findInventoryRow(itemId);
+  if (persisted) return (persisted.batches ?? []) as BatchLot[];
+  return inventory.find((i) => i.id === itemId)?.batches ?? [];
+}
+
+/**
+ * Batches sorted by the item's allocation method (FEFO = expiry asc, FIFO =
+ * receivedOn asc), holding back anything blocked for QC.
+ *
+ * Filtering here is what makes the hold real for costing and issuing — both draw
+ * through `allocate()`, so a blocked lot that stayed in this list would be
+ * picked first whenever it was the oldest.
+ */
 export function getOrderedBatches(itemId: string, method?: AllocationMethod): BatchLot[] {
-  const item = inventory.find((i) => i.id === itemId);
-  if (!item) return [];
+  const all = getAllBatches(itemId);
+  if (all.length === 0) return [];
   const m = method ?? getAllocationMethod(itemId);
-  const sorted = item.batches.filter((b) => b.qty > 0).slice();
+  const sorted = all.filter((b) => b.qty > 0 && !lotIsBlocked(b)).slice();
   if (m === "FIFO") {
     sorted.sort((a, b) => a.receivedOn.localeCompare(b.receivedOn));
   } else {
@@ -375,7 +428,7 @@ export const purchaseOrders: Array<{
     ],
   },
   {
-    id: "PO-2025-0449", vendor: "Aqua Pure BD", items: 2, amount: 92000, date: "2025-11-03", status: "Delivered",
+    id: "PO-2025-0449", vendor: "Aqua Pure BD", items: 2, amount: 92000, date: "2025-11-03", status: "Received",
     lineItems: [
       { itemId: "RM-BV-WTR250", name: "Mineral Water 250ml", qty: 2400, uom: "Bottle", unitPrice: 18 },
       { itemId: "RM-BV-WTR500", name: "Mineral Water 500ml", qty: 1200, uom: "Bottle", unitPrice: 28 },
@@ -413,15 +466,15 @@ export const purchaseOrders: Array<{
 export const demandRequests = [
   {
     id: "DR-9001",
-    reference: "BS-203 Meal Plan",
+    reference: "BS-203 Menu Plan",
     requestedBy: "A. Khan",
     role: "Flight Kitchen Executive",
     date: "2025-11-05 09:45",
     status: "Partially Fulfilled",
     items: [
-      { id: "INV-1002", name: "Chicken Breast", qty: 50, uom: "Kg", type: "Perishable" },
-      { id: "INV-1005", name: "Tomato", qty: 110, uom: "Kg", type: "Perishable" },
-      { id: "INV-1008", name: "Salmon Fillet", qty: 10, uom: "Kg", type: "Frozen" },
+      { id: "INV-1002", name: "Chicken Breast", qty: 50, uom: "Kg" },
+      { id: "INV-1005", name: "Tomato", qty: 110, uom: "Kg" },
+      { id: "INV-1008", name: "Salmon Fillet", qty: 10, uom: "Kg" },
     ],
     note: "Advance kitchen request for 96-hour meal block, day-wise order planning.",
   },
@@ -433,9 +486,9 @@ export const demandRequests = [
     date: "2025-11-05 10:15",
     status: "Pending Store Review",
     items: [
-      { id: "INV-1001", name: "Basmati Rice", qty: 620, uom: "Kg", type: "Dry" },
-      { id: "INV-1005", name: "Tomato", qty: 65, uom: "Kg", type: "Perishable" },
-      { id: "INV-1003", name: "Mineral Water 250ml", qty: 5000, uom: "Bottle", type: "Dry" },
+      { id: "INV-1001", name: "Basmati Rice", qty: 620, uom: "Kg" },
+      { id: "INV-1005", name: "Tomato", qty: 65, uom: "Kg" },
+      { id: "INV-1003", name: "Mineral Water 250ml", qty: 5000, uom: "Bottle" },
     ],
     note: "Store will review and send purchase requisition for low stock items.",
   },
@@ -461,6 +514,22 @@ export const requisitions = [
     requestedBy: "M. Karim",
     date: "2025-11-05 12:05",
     note: "Fresh produce requisition for immediate kitchen stock restock.",
+  },
+  // ── Asset procurement flow seed ───────────────────────────────────────────────
+  {
+    id: "REQ-ASSET-001",
+    source: "Fleet Operations",
+    reference: "PR-ASSET-001",
+    items: 3,
+    status: "Pending Accounts",
+    requestedBy: "M. Karim",
+    date: "2026-06-10 09:30",
+    note: "Asset procurement — catering equipment (trolleys & oven racks) for airline service. Ref: PR-ASSET-001.",
+    demandItems: [
+      { id: "AST-CTR-TROL-FS",  name: "Full Size Meal Trolley", qty: 4, uom: "Pcs" },
+      { id: "AST-CTR-TROL-HS",  name: "Half Size Bar Trolley",  qty: 2, uom: "Pcs" },
+      { id: "AST-CTR-RACK-STD", name: "Standard Oven Rack",     qty: 6, uom: "Pcs" },
+    ],
   },
 ];
 
@@ -498,10 +567,23 @@ export const meals = [
 ];
 
 export const mealOrders = [
-  { id: "MO-1001", date: "2025-11-05", flight: "BS-203", serviceGroup: "Passenger", menuStandard: "KML", mealType: "Lunch", items: 168, calories: 720, status: "Confirmed", note: "BS-203 lunch order" },
-  { id: "MO-1002", date: "2025-11-05", flight: "BS-307", serviceGroup: "Passenger", menuStandard: "CHML", mealType: "Dinner", items: 282, calories: 610, status: "Confirmed", note: "BS-307 dinner order" },
-  { id: "MO-1003", date: "2025-11-06", flight: "BS-101", serviceGroup: "Passenger", menuStandard: "KML", mealType: "Breakfast", items: 68, calories: 480, status: "Confirmed", note: "BS-101 breakfast order" },
-  { id: "MO-1004", date: "2025-11-06", flight: "BS-203", serviceGroup: "Crew", menuStandard: "KML", mealType: "H.Snacks", items: 8, calories: 680, status: "Confirmed", note: "Crew snack order" },
+  { id: "MO-1001", date: "2025-11-05", flight: "BS-203", serviceGroup: "Passenger", menuStandard: "KML",  mealType: "Lunch",     items: 168, calories: 720, status: "Confirmed", note: "BS-203 lunch order" },
+  { id: "MO-1002", date: "2025-11-05", flight: "BS-307", serviceGroup: "Passenger", menuStandard: "CHML", mealType: "Dinner",    items: 282, calories: 610, status: "Confirmed", note: "BS-307 dinner order" },
+  { id: "MO-1003", date: "2025-11-06", flight: "BS-101", serviceGroup: "Passenger", menuStandard: "KML",  mealType: "Breakfast", items: 68,  calories: 480, status: "Confirmed", note: "BS-101 breakfast order" },
+  { id: "MO-1004", date: "2025-11-06", flight: "BS-203", serviceGroup: "Crew",      menuStandard: "KML",  mealType: "H.Snacks",  items: 8,   calories: 680, status: "Confirmed", note: "Crew snack order" },
+  // Return-flight linked meal orders (used by Consumable Returns → Log Return)
+  { id: "MO-1005", date: "2026-06-28", flight: "BG-401", serviceGroup: "Passenger", menuStandard: "KML",  mealType: "Lunch",     items: 186, calories: 720, status: "Confirmed", note: "BG-401 Y-class lunch" },
+  { id: "MO-1006", date: "2026-06-28", flight: "BG-401", serviceGroup: "Passenger", menuStandard: "KML",  mealType: "Snacks",    items: 186, calories: 380, status: "Confirmed", note: "BG-401 Y-class snack" },
+  { id: "MO-1007", date: "2026-06-28", flight: "BG-401", serviceGroup: "Crew",      menuStandard: "KML",  mealType: "H.Snacks",  items: 8,   calories: 680, status: "Confirmed", note: "BG-401 crew snack" },
+  { id: "MO-1008", date: "2026-06-28", flight: "BG-522", serviceGroup: "Passenger", menuStandard: "KML",  mealType: "Lunch",     items: 214, calories: 720, status: "Confirmed", note: "BG-522 Y-class lunch" },
+  { id: "MO-1009", date: "2026-06-28", flight: "BG-522", serviceGroup: "Passenger", menuStandard: "CHML", mealType: "Dinner",    items: 214, calories: 610, status: "Confirmed", note: "BG-522 Y-class dinner" },
+  { id: "MO-1010", date: "2026-06-28", flight: "BG-522", serviceGroup: "Passenger", menuStandard: "KML",  mealType: "Snacks",    items: 214, calories: 260, status: "Confirmed", note: "BG-522 Y-class snack" },
+  { id: "MO-1011", date: "2026-06-28", flight: "BG-522", serviceGroup: "Crew",      menuStandard: "KML",  mealType: "H.Snacks",  items: 12,  calories: 680, status: "Confirmed", note: "BG-522 crew snack" },
+  { id: "MO-1012", date: "2026-06-28", flight: "BS-105", serviceGroup: "Passenger", menuStandard: "KML",  mealType: "Snacks",    items: 72,  calories: 380, status: "Confirmed", note: "BS-105 snack" },
+  { id: "MO-1013", date: "2026-06-28", flight: "BS-141", serviceGroup: "Passenger", menuStandard: "KML",  mealType: "Snacks",    items: 68,  calories: 380, status: "Confirmed", note: "BS-141 snack" },
+  { id: "MO-1014", date: "2026-06-28", flight: "VQ-901", serviceGroup: "Passenger", menuStandard: "CHML", mealType: "Dinner",    items: 162, calories: 610, status: "Confirmed", note: "VQ-901 dinner" },
+  { id: "MO-1015", date: "2026-06-28", flight: "VQ-901", serviceGroup: "Passenger", menuStandard: "VGML", mealType: "Snacks",    items: 162, calories: 260, status: "Confirmed", note: "VQ-901 snack" },
+  { id: "MO-1016", date: "2026-06-28", flight: "VQ-901", serviceGroup: "Crew",      menuStandard: "KML",  mealType: "H.Snacks",  items: 10,  calories: 680, status: "Confirmed", note: "VQ-901 crew snack" },
 ];
 
 export const productionOrders = [
@@ -541,6 +623,9 @@ export const vendors = [
   { id: "V-003", name: "Aqua Pure BD", category: "Beverage", rating: 4.5, orders: 64, onTime: "94%" },
   { id: "V-004", name: "Spice World", category: "Spices", rating: 4.3, orders: 38, onTime: "89%" },
   { id: "V-005", name: "Royal Bakery Supplies", category: "Bakery", rating: 4.6, orders: 72, onTime: "92%" },
+  { id: "V-006", name: "Samsung Electronics BD", category: "Equipment/Assets", rating: 4.5, orders: 12, onTime: "95%" },
+  { id: "V-007", name: "Sony Corporation BD", category: "Equipment/Assets", rating: 4.4, orders: 8, onTime: "93%" },
+  { id: "V-008", name: "Other Supplier", category: "Equipment/Assets", rating: 0, orders: 0, onTime: "—" },
 ];
 
 export const assets = [
@@ -599,16 +684,26 @@ export type ConsumableCategory =
 export type ConsumableItem = {
   id: string;
   name: string;
-  category: ConsumableCategory;
+  category: ConsumableCategory | string;
   uom: string;
   stock: number;
   reorder: number;
   unitCost: number;
   binLocation?: string;
   status: "OK" | "Low" | "Critical";
+  // Galley-sheet fields (present on items that are galley Handing/Taking lines).
+  // The galley plan's Beverages/Amenities/Equipment tabs read these from the
+  // inventory store so the sheet is driven by inventory data, not hardcoded.
+  /** Open string, not a fixed union — galley groups are Item Profile data now
+   *  (see ItemMaster.galleyGroup / lib/galley-groups.ts). */
+  galleyGroup?: string;
+  galleySection?: string;
+  galleyUnit?: string;
+  rollupTo?: string;
+  auto?: boolean;
 };
 
-export const consumableItems: ConsumableItem[] = [
+const SEED_CONSUMABLES: ConsumableItem[] = [
   { id: "CNS-001", name: "Dinner Napkin (Y-class)",          category: "Napkin",      uom: "Pcs",  stock: 6400, reorder: 3000, unitCost: 0.6,  binLocation: "A1-R1-S1", status: "OK" },
   { id: "CNS-002", name: "Dinner Napkin (B-class)",          category: "Napkin",      uom: "Pcs",  stock: 1200, reorder: 1500, unitCost: 0.9,  binLocation: "A1-R1-S2", status: "Low" },
   { id: "CNS-003", name: "Cocktail Napkin",                  category: "Napkin",      uom: "Pcs",  stock: 980,  reorder: 1200, unitCost: 0.4,  binLocation: "A1-R1-S3", status: "Low" },
@@ -627,6 +722,37 @@ export const consumableItems: ConsumableItem[] = [
   { id: "CNS-016", name: "Meal Box (Foil Lid)",              category: "Packaging",   uom: "Pcs",  stock: 2600, reorder: 2000, unitCost: 6.5,  binLocation: "A7-R1-S1", status: "OK" },
   { id: "CNS-017", name: "Aluminum Foil Sheet",              category: "Packaging",   uom: "Pcs",  stock: 1800, reorder: 1500, unitCost: 0.9,  binLocation: "A7-R1-S2", status: "OK" },
 ];
+
+// Galley Handing/Taking sheet stock lines (Beverages/Amenities/Equipment),
+// promoted into the consumables inventory so the galley plan reads its item
+// lists from inventory data. `id` = the plan quantity key so the plan, the
+// sheet, and the allocation/deduction all share one identifier. Auto-subtotal
+// lines carry no stock (computed) and are excluded here.
+function seededStatus(stock: number, reorder: number): "OK" | "Low" | "Critical" {
+  if (stock < reorder * 0.5) return "Critical";
+  if (stock < reorder) return "Low";
+  return "OK";
+}
+const GALLEY_STOCK_CONSUMABLES: ConsumableItem[] = GALLEY_STOCK_DEFS.map((d) => {
+  const stock = 1000;
+  const reorder = 150;
+  return {
+    id: d.key,
+    name: d.label,
+    category: d.section,
+    uom: d.unit ?? "Pcs",
+    stock,
+    reorder,
+    unitCost: d.unitCost ?? 0,
+    status: seededStatus(stock, reorder),
+    galleyGroup: d.group,
+    galleySection: d.section,
+    galleyUnit: d.unit,
+    rollupTo: d.rollupTo,
+  };
+});
+
+export const consumableItems: ConsumableItem[] = [...SEED_CONSUMABLES, ...GALLEY_STOCK_CONSUMABLES];
 
 export type ConsumableUsage = {
   id: string;
@@ -656,16 +782,27 @@ export const consumableUsage: ConsumableUsage[] = [
 export type EquipmentCategory =
   | "Trolley" | "Oven Rack" | "Container" | "Tray" | "Galley Insert" | "Hot Box";
 
+export type EquipmentAttachment = { label: string; fileName: string };
+
 export type EquipmentAsset = {
   id: string;
   name: string;
-  category: EquipmentCategory;
+  category: EquipmentCategory | string;
   serialNo: string;
   rfidTag?: string;
   location: string;
   lastMaintenance: string;
   nextMaintenance: string;
-  status: "In Service" | "In Maintenance" | "Damaged" | "Retired";
+  status: "In Service" | "In Maintenance" | "Damaged" | "Retired" | "New" | "Used" | "Assigned" | "Destroyed";
+  grnNumber?: string;
+  purchaseDate?: string;
+  supplierName?: string;
+  /** Date the asset was entered into the register (defaults to today). */
+  registrationDate?: string;
+  /** Warranty coverage window — start typically = purchase/GRN date. */
+  warrantyStart?: string;
+  warrantyEnd?: string;
+  attachments?: EquipmentAttachment[];
 };
 
 export const equipmentAssets: EquipmentAsset[] = [
@@ -679,6 +816,28 @@ export const equipmentAssets: EquipmentAsset[] = [
   { id: "EQP-C-002", name: "Insulated Beverage Box",  category: "Hot Box",       serialNo: "HB-401",  rfidTag: "RF-HB0401", location: "BG-401",        lastMaintenance: "2026-02-28", nextMaintenance: "2026-08-28", status: "In Service" },
   { id: "EQP-G-001", name: "Galley Insert (Half)",    category: "Galley Insert", serialNo: "GI-501",  rfidTag: "RF-GI0501", location: "Hot Kitchen",   lastMaintenance: "2026-04-12", nextMaintenance: "2026-10-12", status: "In Service" },
   { id: "EQP-TR-01", name: "Cabin Service Tray",      category: "Tray",          serialNo: "CT-601",  rfidTag: "RF-CT0601", location: "Cold Kitchen",  lastMaintenance: "2026-04-20", nextMaintenance: "2026-10-20", status: "In Service" },
+];
+
+export type EquipmentGrn = {
+  id: string;
+  date: string;
+  poRef: string;
+  vendor: string;
+  description: string;
+  qty: number;
+  uom: string;
+  receivedBy: string;
+  status: "Accepted" | "Partial" | "Rejected";
+};
+
+export const equipmentGrns: EquipmentGrn[] = [
+  { id: "EGRN-001", date: "2026-05-10", poRef: "EPO-2026-0101", vendor: "Driessen Catering Equipment", description: "Full Size Meal Trolley",  qty: 4, uom: "Pcs", receivedBy: "M. Karim",  status: "Accepted" },
+  { id: "EGRN-002", date: "2026-05-10", poRef: "EPO-2026-0101", vendor: "Driessen Catering Equipment", description: "Half Size Bar Trolley",   qty: 2, uom: "Pcs", receivedBy: "M. Karim",  status: "Accepted" },
+  { id: "EGRN-003", date: "2026-04-15", poRef: "EPO-2026-0089", vendor: "Zodiac Aerospace Galley",     description: "Standard Oven Rack",      qty: 6, uom: "Pcs", receivedBy: "S. Ahmed",  status: "Accepted" },
+  { id: "EGRN-004", date: "2026-04-15", poRef: "EPO-2026-0089", vendor: "Zodiac Aerospace Galley",     description: "Wide Oven Rack",          qty: 3, uom: "Pcs", receivedBy: "S. Ahmed",  status: "Partial"  },
+  { id: "EGRN-005", date: "2026-03-20", poRef: "EPO-2026-0072", vendor: "ATA Equipment Ltd",           description: "Galley Insert (Half)",    qty: 8, uom: "Pcs", receivedBy: "F. Begum",  status: "Accepted" },
+  { id: "EGRN-006", date: "2026-03-20", poRef: "EPO-2026-0072", vendor: "ATA Equipment Ltd",           description: "Insulated Hot Box",       qty: 4, uom: "Pcs", receivedBy: "F. Begum",  status: "Accepted" },
+  { id: "EGRN-007", date: "2026-06-10", poRef: "EPO-2026-0115", vendor: "LSG Sky Chefs Supply",        description: "Cabin Service Tray",      qty: 12, uom: "Pcs", receivedBy: "M. Karim", status: "Accepted" },
 ];
 
 export type EquipmentReturn = {
@@ -909,7 +1068,452 @@ const _billOfMaterialsRaw: BillOfMaterial[] = [
       { material: "RM-2702 - Additives (Litre)", type: "Raw Material", excludeScrap: "No", altQty: 0, quantity: 0.05, uom: "Litre", wastagePct: 0, totalQty: 0.05, avgRate: 626, total: 31.30 },
     ],
   },
+  ...buildMealPlanBoms(),
 ];
+
+// ── Meal-plan BOMs ──────────────────────────────────────────────────────────
+// Helper-generated recipes for every meal-plan item that appears in
+// `meal-planning-data.ts`. Without these, "Create All Orders" from the
+// Production Order page would create empty production orders with no
+// materials computed and no Demand Request raised. Each recipe lists
+// realistic raw + packaging components in catering-realistic quantities so
+// MRP, demand requests, and FEFO allocation flows can all light up.
+
+type MealBomSpec = {
+  name: string;
+  category: string;
+  section: string;
+  unitCost: number;
+  yieldPortions: number;
+  materials: Array<{
+    code: string;
+    name: string;
+    qty: number;
+    uom: string;
+    rate: number;
+    type?: "Raw Material" | "Packaging" | "Other";
+  }>;
+};
+
+function buildMealPlanBoms(): BillOfMaterial[] {
+  // Shared packaging stub — every catered meal item gets a meal-box tray so
+  // the Demand Request includes packaging shortfalls as well as raw inputs.
+  const PKG = {
+    code: "PKG-2710", name: "Meal Box (Foil/Paper)",
+    qty: 1, uom: "PCS", rate: 12, type: "Packaging" as const,
+  };
+
+  const specs: MealBomSpec[] = [
+    // ── Rice / grain main courses ──
+    { name: "Plain Polao", category: "Hot Kitchen", section: "Main Course", unitCost: 38, yieldPortions: 1, materials: [
+      { code: "RM-2701-RICE",  name: "Polao Rice",     qty: 0.18, uom: "KG", rate: 95 },
+      { code: "RM-2710-GHEE",  name: "Ghee",           qty: 0.01, uom: "KG", rate: 1100 },
+      PKG,
+    ]},
+    { name: "Saffron Rice", category: "Hot Kitchen", section: "Main Course", unitCost: 42, yieldPortions: 1, materials: [
+      { code: "RM-2701-RICE",  name: "Polao Rice",     qty: 0.17, uom: "KG", rate: 95 },
+      { code: "RM-2720-SAFF",  name: "Saffron",        qty: 0.0002, uom: "KG", rate: 12000 },
+      PKG,
+    ]},
+    { name: "Jeera Polao", category: "Hot Kitchen", section: "Main Course", unitCost: 39, yieldPortions: 1, materials: [
+      { code: "RM-2701-RICE",  name: "Polao Rice",     qty: 0.18, uom: "KG", rate: 95 },
+      { code: "RM-2721-JEERA", name: "Cumin Seed",     qty: 0.003, uom: "KG", rate: 800 },
+      PKG,
+    ]},
+    { name: "Steamed Rice", category: "Hot Kitchen", section: "Main Course", unitCost: 26, yieldPortions: 1, materials: [
+      { code: "RM-2702-PRICE", name: "Plain Rice",     qty: 0.18, uom: "KG", rate: 75 },
+      PKG,
+    ]},
+    { name: "Boiled Rice", category: "Hot Kitchen", section: "Main Course", unitCost: 24, yieldPortions: 1, materials: [
+      { code: "RM-2702-PRICE", name: "Plain Rice",     qty: 0.18, uom: "KG", rate: 70 },
+      PKG,
+    ]},
+    { name: "Plain Rice", category: "Hot Kitchen", section: "Main Course", unitCost: 24, yieldPortions: 1, materials: [
+      { code: "RM-2702-PRICE", name: "Plain Rice",     qty: 0.18, uom: "KG", rate: 70 },
+      PKG,
+    ]},
+    { name: "Vegetable Biryani", category: "Hot Kitchen", section: "Main Course", unitCost: 64, yieldPortions: 1, materials: [
+      { code: "RM-2701-RICE",  name: "Polao Rice",     qty: 0.20, uom: "KG", rate: 95 },
+      { code: "RM-2730-MIXV",  name: "Mixed Vegetables", qty: 0.10, uom: "KG", rate: 65 },
+      { code: "RM-2731-SPICE", name: "Biryani Spice Mix", qty: 0.008, uom: "KG", rate: 380 },
+      PKG,
+    ]},
+    { name: "Chicken Khichuri", category: "Hot Kitchen", section: "Main Course", unitCost: 72, yieldPortions: 1, materials: [
+      { code: "RM-2702-PRICE", name: "Plain Rice",     qty: 0.15, uom: "KG", rate: 70 },
+      { code: "RM-2740-MOOG",  name: "Moog Dal",       qty: 0.05, uom: "KG", rate: 140 },
+      { code: "RM-2750-CHKN",  name: "Chicken",        qty: 0.08, uom: "KG", rate: 280 },
+      PKG,
+    ]},
+
+    // ── Bread / wraps ──
+    { name: "Roti", category: "Hot Kitchen", section: "Bread", unitCost: 14, yieldPortions: 1, materials: [
+      { code: "RM-2760-FLOUR", name: "Wheat Flour",    qty: 0.06, uom: "KG", rate: 65 },
+      { code: "RM-2761-OIL",   name: "Cooking Oil",    qty: 0.003, uom: "Litre", rate: 180 },
+      PKG,
+    ]},
+    { name: "Garlic Naan", category: "Hot Kitchen", section: "Bread", unitCost: 22, yieldPortions: 1, materials: [
+      { code: "RM-2762-NAAN",  name: "Naan Flour",     qty: 0.07, uom: "KG", rate: 90 },
+      { code: "RM-2763-GARLC", name: "Garlic Paste",   qty: 0.005, uom: "KG", rate: 180 },
+      PKG,
+    ]},
+    { name: "Kulcha", category: "Hot Kitchen", section: "Bread", unitCost: 20, yieldPortions: 1, materials: [
+      { code: "RM-2762-NAAN",  name: "Naan Flour",     qty: 0.07, uom: "KG", rate: 90 },
+      { code: "RM-2764-DAIRY", name: "Yoghurt",        qty: 0.02, uom: "KG", rate: 110 },
+      PKG,
+    ]},
+    { name: "Paratha", category: "Hot Kitchen", section: "Bread", unitCost: 18, yieldPortions: 1, materials: [
+      { code: "RM-2760-FLOUR", name: "Wheat Flour",    qty: 0.07, uom: "KG", rate: 65 },
+      { code: "RM-2761-OIL",   name: "Cooking Oil",    qty: 0.008, uom: "Litre", rate: 180 },
+      PKG,
+    ]},
+    { name: "Roll Sandwich with Chicken & Cheese", category: "Cold Kitchen", section: "Sandwich", unitCost: 95, yieldPortions: 1, materials: [
+      { code: "RM-2770-WRAP",  name: "Wrap Bread",     qty: 1, uom: "PCS", rate: 24 },
+      { code: "RM-2750-CHKN",  name: "Chicken",        qty: 0.07, uom: "KG", rate: 280 },
+      { code: "RM-2771-CHEES", name: "Cheese Slice",   qty: 1, uom: "PCS", rate: 18 },
+      PKG,
+    ]},
+    { name: "Vegetable Sandwich", category: "Cold Kitchen", section: "Sandwich", unitCost: 52, yieldPortions: 1, materials: [
+      { code: "RM-2772-BREAD", name: "Sandwich Bread", qty: 2, uom: "PCS", rate: 8 },
+      { code: "RM-2773-VEGFL", name: "Veg Filling",    qty: 0.08, uom: "KG", rate: 220 },
+      { code: "RM-2774-BUTTR", name: "Butter",         qty: 0.005, uom: "KG", rate: 950 },
+      PKG,
+    ]},
+    { name: "Veg Frankie", category: "Cold Kitchen", section: "Sandwich", unitCost: 48, yieldPortions: 1, materials: [
+      { code: "RM-2770-WRAP",  name: "Wrap Bread",     qty: 1, uom: "PCS", rate: 24 },
+      { code: "RM-2773-VEGFL", name: "Veg Filling",    qty: 0.06, uom: "KG", rate: 220 },
+      PKG,
+    ]},
+
+    // ── Meat dishes ──
+    { name: "Beef Rezala", category: "Hot Kitchen", section: "Main Course", unitCost: 165, yieldPortions: 1, materials: [
+      { code: "RM-2780-BEEF",  name: "Beef",           qty: 0.10, uom: "KG", rate: 680 },
+      { code: "RM-2731-SPICE", name: "Biryani Spice Mix", qty: 0.005, uom: "KG", rate: 380 },
+      { code: "RM-2764-DAIRY", name: "Yoghurt",        qty: 0.02, uom: "KG", rate: 110 },
+      PKG,
+    ]},
+    { name: "Mutton Rezala", category: "Hot Kitchen", section: "Main Course", unitCost: 215, yieldPortions: 1, materials: [
+      { code: "RM-2781-MUTTN", name: "Mutton",         qty: 0.11, uom: "KG", rate: 820 },
+      { code: "RM-2731-SPICE", name: "Biryani Spice Mix", qty: 0.005, uom: "KG", rate: 380 },
+      { code: "RM-2764-DAIRY", name: "Yoghurt",        qty: 0.02, uom: "KG", rate: 110 },
+      PKG,
+    ]},
+    { name: "Chicken Masala", category: "Hot Kitchen", section: "Main Course", unitCost: 95, yieldPortions: 1, materials: [
+      { code: "RM-2750-CHKN",  name: "Chicken",        qty: 0.10, uom: "KG", rate: 280 },
+      { code: "RM-2790-MASLA", name: "Masala Mix",     qty: 0.008, uom: "KG", rate: 350 },
+      PKG,
+    ]},
+    { name: "Chicken Dopiaza", category: "Hot Kitchen", section: "Main Course", unitCost: 92, yieldPortions: 1, materials: [
+      { code: "RM-2750-CHKN",  name: "Chicken",        qty: 0.10, uom: "KG", rate: 280 },
+      { code: "RM-2791-ONION", name: "Onion",          qty: 0.06, uom: "KG", rate: 80 },
+      PKG,
+    ]},
+    { name: "Chicken Korma", category: "Hot Kitchen", section: "Main Course", unitCost: 105, yieldPortions: 1, materials: [
+      { code: "RM-2750-CHKN",  name: "Chicken",        qty: 0.10, uom: "KG", rate: 280 },
+      { code: "RM-2792-CASHW", name: "Cashew Paste",   qty: 0.01, uom: "KG", rate: 1400 },
+      { code: "RM-2764-DAIRY", name: "Yoghurt",        qty: 0.02, uom: "KG", rate: 110 },
+      PKG,
+    ]},
+    { name: "Tandoori Chicken", category: "Hot Kitchen", section: "Main Course", unitCost: 110, yieldPortions: 1, materials: [
+      { code: "RM-2750-CHKN",  name: "Chicken",        qty: 0.10, uom: "KG", rate: 280 },
+      { code: "RM-2793-TANDR", name: "Tandoori Marinade", qty: 0.02, uom: "KG", rate: 480 },
+      PKG,
+    ]},
+    { name: "Korean Fried Chicken", category: "Hot Kitchen", section: "Main Course", unitCost: 135, yieldPortions: 1, materials: [
+      { code: "RM-2750-CHKN",  name: "Chicken",        qty: 0.10, uom: "KG", rate: 280 },
+      { code: "RM-2794-KSAUC", name: "Korean Glaze",   qty: 0.025, uom: "KG", rate: 720 },
+      { code: "RM-2795-PFLR",  name: "Coating Flour",  qty: 0.02, uom: "KG", rate: 110 },
+      PKG,
+    ]},
+    { name: "Fish Curry", category: "Hot Kitchen", section: "Main Course", unitCost: 120, yieldPortions: 1, materials: [
+      { code: "RM-2796-FISH",  name: "Fish Fillet",    qty: 0.10, uom: "KG", rate: 720 },
+      { code: "RM-2790-MASLA", name: "Masala Mix",     qty: 0.008, uom: "KG", rate: 350 },
+      PKG,
+    ]},
+
+    // ── Veg / dal ──
+    { name: "Mug Dal", category: "Hot Kitchen", section: "Dal", unitCost: 32, yieldPortions: 1, materials: [
+      { code: "RM-2740-MOOG",  name: "Moog Dal",       qty: 0.06, uom: "KG", rate: 140 },
+      { code: "RM-2761-OIL",   name: "Cooking Oil",    qty: 0.005, uom: "Litre", rate: 180 },
+      PKG,
+    ]},
+    { name: "Mug Dal Vuna", category: "Hot Kitchen", section: "Dal", unitCost: 36, yieldPortions: 1, materials: [
+      { code: "RM-2740-MOOG",  name: "Moog Dal",       qty: 0.06, uom: "KG", rate: 140 },
+      { code: "RM-2791-ONION", name: "Onion",          qty: 0.03, uom: "KG", rate: 80 },
+      { code: "RM-2710-GHEE",  name: "Ghee",           qty: 0.005, uom: "KG", rate: 1100 },
+      PKG,
+    ]},
+    { name: "Dal Butter Fry", category: "Hot Kitchen", section: "Dal", unitCost: 38, yieldPortions: 1, materials: [
+      { code: "RM-2741-DAL",   name: "Yellow Dal",     qty: 0.06, uom: "KG", rate: 130 },
+      { code: "RM-2774-BUTTR", name: "Butter",         qty: 0.01, uom: "KG", rate: 950 },
+      PKG,
+    ]},
+    { name: "Dal Tadka", category: "Hot Kitchen", section: "Dal", unitCost: 30, yieldPortions: 1, materials: [
+      { code: "RM-2741-DAL",   name: "Yellow Dal",     qty: 0.06, uom: "KG", rate: 130 },
+      { code: "RM-2721-JEERA", name: "Cumin Seed",     qty: 0.002, uom: "KG", rate: 800 },
+      PKG,
+    ]},
+    { name: "Chana Dal", category: "Hot Kitchen", section: "Dal", unitCost: 34, yieldPortions: 1, materials: [
+      { code: "RM-2742-CHANA", name: "Chana Dal",      qty: 0.06, uom: "KG", rate: 160 },
+      { code: "RM-2761-OIL",   name: "Cooking Oil",    qty: 0.005, uom: "Litre", rate: 180 },
+      PKG,
+    ]},
+    { name: "Mixed Veg", category: "Hot Kitchen", section: "Vegetable", unitCost: 28, yieldPortions: 1, materials: [
+      { code: "RM-2730-MIXV",  name: "Mixed Vegetables", qty: 0.08, uom: "KG", rate: 65 },
+      { code: "RM-2761-OIL",   name: "Cooking Oil",    qty: 0.005, uom: "Litre", rate: 180 },
+      PKG,
+    ]},
+    { name: "Mixed Veg Curry", category: "Hot Kitchen", section: "Vegetable", unitCost: 32, yieldPortions: 1, materials: [
+      { code: "RM-2730-MIXV",  name: "Mixed Vegetables", qty: 0.08, uom: "KG", rate: 65 },
+      { code: "RM-2790-MASLA", name: "Masala Mix",     qty: 0.005, uom: "KG", rate: 350 },
+      PKG,
+    ]},
+    { name: "Sauteed Veg", category: "Hot Kitchen", section: "Vegetable", unitCost: 26, yieldPortions: 1, materials: [
+      { code: "RM-2730-MIXV",  name: "Mixed Vegetables", qty: 0.08, uom: "KG", rate: 65 },
+      { code: "RM-2774-BUTTR", name: "Butter",         qty: 0.005, uom: "KG", rate: 950 },
+      PKG,
+    ]},
+    { name: "Sauteed Vegetables", category: "Hot Kitchen", section: "Vegetable", unitCost: 26, yieldPortions: 1, materials: [
+      { code: "RM-2730-MIXV",  name: "Mixed Vegetables", qty: 0.08, uom: "KG", rate: 65 },
+      { code: "RM-2774-BUTTR", name: "Butter",         qty: 0.005, uom: "KG", rate: 950 },
+      PKG,
+    ]},
+    { name: "Buttered Veg", category: "Hot Kitchen", section: "Vegetable", unitCost: 24, yieldPortions: 1, materials: [
+      { code: "RM-2730-MIXV",  name: "Mixed Vegetables", qty: 0.06, uom: "KG", rate: 65 },
+      { code: "RM-2774-BUTTR", name: "Butter",         qty: 0.008, uom: "KG", rate: 950 },
+      PKG,
+    ]},
+    { name: "Paneer Tikka Masala", category: "Hot Kitchen", section: "Main Course", unitCost: 88, yieldPortions: 1, materials: [
+      { code: "RM-2800-PANER", name: "Paneer",         qty: 0.08, uom: "KG", rate: 540 },
+      { code: "RM-2790-MASLA", name: "Masala Mix",     qty: 0.008, uom: "KG", rate: 350 },
+      { code: "RM-2764-DAIRY", name: "Yoghurt",        qty: 0.02, uom: "KG", rate: 110 },
+      PKG,
+    ]},
+    { name: "Channa Masala", category: "Hot Kitchen", section: "Vegetable", unitCost: 42, yieldPortions: 1, materials: [
+      { code: "RM-2742-CHANA", name: "Chana Dal",      qty: 0.06, uom: "KG", rate: 160 },
+      { code: "RM-2790-MASLA", name: "Masala Mix",     qty: 0.006, uom: "KG", rate: 350 },
+      PKG,
+    ]},
+    { name: "Raita", category: "Cold Kitchen", section: "Side", unitCost: 18, yieldPortions: 1, materials: [
+      { code: "RM-2764-DAIRY", name: "Yoghurt",        qty: 0.05, uom: "KG", rate: 110 },
+      { code: "RM-2810-CUCMB", name: "Cucumber",       qty: 0.02, uom: "KG", rate: 55 },
+      PKG,
+    ]},
+
+    // ── Egg ──
+    { name: "Fried Egg", category: "Cold Kitchen", section: "Breakfast", unitCost: 22, yieldPortions: 1, materials: [
+      { code: "RM-2820-EGG",   name: "Egg",            qty: 1, uom: "PCS", rate: 12 },
+      { code: "RM-2761-OIL",   name: "Cooking Oil",    qty: 0.005, uom: "Litre", rate: 180 },
+      PKG,
+    ]},
+    { name: "Scrambled Egg", category: "Cold Kitchen", section: "Breakfast", unitCost: 28, yieldPortions: 1, materials: [
+      { code: "RM-2820-EGG",   name: "Egg",            qty: 2, uom: "PCS", rate: 12 },
+      { code: "RM-2774-BUTTR", name: "Butter",         qty: 0.003, uom: "KG", rate: 950 },
+      PKG,
+    ]},
+    { name: "Boiled Egg", category: "Cold Kitchen", section: "Breakfast", unitCost: 14, yieldPortions: 1, materials: [
+      { code: "RM-2820-EGG",   name: "Egg",            qty: 1, uom: "PCS", rate: 12 },
+      PKG,
+    ]},
+
+    // ── Sides ──
+    { name: "Potato Wedges", category: "Hot Kitchen", section: "Side", unitCost: 22, yieldPortions: 1, materials: [
+      { code: "RM-2830-POTAT", name: "Potato",         qty: 0.08, uom: "KG", rate: 45 },
+      { code: "RM-2761-OIL",   name: "Cooking Oil",    qty: 0.01, uom: "Litre", rate: 180 },
+      PKG,
+    ]},
+    { name: "Fruit Salad", category: "Cold Kitchen", section: "Side", unitCost: 38, yieldPortions: 1, materials: [
+      { code: "RM-2840-FRUIT", name: "Mixed Fruit",    qty: 0.08, uom: "KG", rate: 280 },
+      PKG,
+    ]},
+
+    // ── Desserts ──
+    { name: "Vanilla Pastry", category: "Bakery", section: "Dessert", unitCost: 48, yieldPortions: 1, materials: [
+      { code: "RM-2850-CAKE",  name: "Vanilla Sponge", qty: 0.05, uom: "KG", rate: 480 },
+      { code: "RM-2851-CREAM", name: "Cream",          qty: 0.02, uom: "KG", rate: 320 },
+      PKG,
+    ]},
+    { name: "Mango Mousse", category: "Bakery", section: "Dessert", unitCost: 52, yieldPortions: 1, materials: [
+      { code: "RM-2860-MANGO", name: "Mango Pulp",     qty: 0.05, uom: "KG", rate: 420 },
+      { code: "RM-2851-CREAM", name: "Cream",          qty: 0.03, uom: "KG", rate: 320 },
+      PKG,
+    ]},
+    { name: "Yoghurt", category: "Cold Kitchen", section: "Dessert", unitCost: 22, yieldPortions: 1, materials: [
+      { code: "RM-2764-DAIRY", name: "Yoghurt",        qty: 0.08, uom: "KG", rate: 110 },
+      PKG,
+    ]},
+    { name: "Yoghurt & Semolina", category: "Cold Kitchen", section: "Dessert", unitCost: 34, yieldPortions: 1, materials: [
+      { code: "RM-2764-DAIRY", name: "Yoghurt",        qty: 0.06, uom: "KG", rate: 110 },
+      { code: "RM-2870-SEMOL", name: "Semolina",       qty: 0.03, uom: "KG", rate: 95 },
+      PKG,
+    ]},
+    { name: "Firni & Semolina", category: "Cold Kitchen", section: "Dessert", unitCost: 38, yieldPortions: 1, materials: [
+      { code: "RM-2880-MILK",  name: "Milk",           qty: 0.05, uom: "Litre", rate: 95 },
+      { code: "RM-2870-SEMOL", name: "Semolina",       qty: 0.025, uom: "KG", rate: 95 },
+      { code: "RM-2890-SUGAR", name: "Sugar",          qty: 0.015, uom: "KG", rate: 130 },
+      PKG,
+    ]},
+    { name: "Firni & Vanilla Pastry", category: "Bakery", section: "Dessert", unitCost: 56, yieldPortions: 1, materials: [
+      { code: "RM-2880-MILK",  name: "Milk",           qty: 0.04, uom: "Litre", rate: 95 },
+      { code: "RM-2850-CAKE",  name: "Vanilla Sponge", qty: 0.03, uom: "KG", rate: 480 },
+      { code: "RM-2890-SUGAR", name: "Sugar",          qty: 0.015, uom: "KG", rate: 130 },
+      PKG,
+    ]},
+    { name: "Gulab Jamun", category: "Bakery", section: "Dessert", unitCost: 32, yieldPortions: 1, materials: [
+      { code: "RM-2900-KHOYA", name: "Khoya",          qty: 0.03, uom: "KG", rate: 380 },
+      { code: "RM-2890-SUGAR", name: "Sugar",          qty: 0.025, uom: "KG", rate: 130 },
+      PKG,
+    ]},
+
+    // ── Combo / multi-output ──
+    { name: "Plain Polao, Saffron Rice, Chicken Korma, Kitkat Chocolate", category: "Hot Kitchen", section: "Combo", unitCost: 220, yieldPortions: 1, materials: [
+      { code: "RM-2701-RICE",  name: "Polao Rice",     qty: 0.20, uom: "KG", rate: 95 },
+      { code: "RM-2750-CHKN",  name: "Chicken",        qty: 0.10, uom: "KG", rate: 280 },
+      { code: "RM-2792-CASHW", name: "Cashew Paste",   qty: 0.01, uom: "KG", rate: 1400 },
+      { code: "RM-2910-KKAT",  name: "Kitkat Bar",     qty: 1, uom: "PCS", rate: 35 },
+      PKG,
+    ]},
+
+    // ── Additional meal-plan menus (BOM coverage so demand resolves to real
+    //    raw + packaging materials instead of the synthesized generic recipe) ──
+    { name: "Beef Kala Bhuna", category: "Hot Kitchen", section: "Main Course", unitCost: 178, yieldPortions: 1, materials: [
+      { code: "RM-2780-BEEF",  name: "Beef",           qty: 0.11, uom: "KG", rate: 680 },
+      { code: "RM-2791-ONION", name: "Onion",          qty: 0.05, uom: "KG", rate: 80 },
+      { code: "RM-2790-MASLA", name: "Masala Mix",     qty: 0.009, uom: "KG", rate: 350 },
+      { code: "RM-2761-OIL",   name: "Cooking Oil",    qty: 0.008, uom: "Litre", rate: 180 },
+      PKG,
+    ]},
+    { name: "Chicken Bhuna", category: "Hot Kitchen", section: "Main Course", unitCost: 96, yieldPortions: 1, materials: [
+      { code: "RM-2750-CHKN",  name: "Chicken",        qty: 0.10, uom: "KG", rate: 280 },
+      { code: "RM-2791-ONION", name: "Onion",          qty: 0.05, uom: "KG", rate: 80 },
+      { code: "RM-2790-MASLA", name: "Masala Mix",     qty: 0.008, uom: "KG", rate: 350 },
+      PKG,
+    ]},
+    { name: "Grilled Chicken", category: "Hot Kitchen", section: "Main Course", unitCost: 116, yieldPortions: 1, materials: [
+      { code: "RM-2750-CHKN",  name: "Chicken",           qty: 0.12, uom: "KG", rate: 280 },
+      { code: "RM-2793-TANDR", name: "Tandoori Marinade", qty: 0.015, uom: "KG", rate: 480 },
+      { code: "RM-2761-OIL",   name: "Cooking Oil",       qty: 0.006, uom: "Litre", rate: 180 },
+      PKG,
+    ]},
+    { name: "Lemon Grilled Fish", category: "Hot Kitchen", section: "Main Course", unitCost: 128, yieldPortions: 1, materials: [
+      { code: "RM-2796-FISH",  name: "Fish Fillet",    qty: 0.11, uom: "KG", rate: 720 },
+      { code: "RM-2811-LEMON", name: "Lemon",          qty: 0.02, uom: "KG", rate: 60 },
+      { code: "RM-2761-OIL",   name: "Cooking Oil",    qty: 0.006, uom: "Litre", rate: 180 },
+      PKG,
+    ]},
+    { name: "Mutton Rogan Josh", category: "Hot Kitchen", section: "Main Course", unitCost: 228, yieldPortions: 1, materials: [
+      { code: "RM-2781-MUTTN", name: "Mutton",         qty: 0.12, uom: "KG", rate: 820 },
+      { code: "RM-2731-SPICE", name: "Biryani Spice Mix", qty: 0.006, uom: "KG", rate: 380 },
+      { code: "RM-2764-DAIRY", name: "Yoghurt",        qty: 0.02, uom: "KG", rate: 110 },
+      { code: "RM-2791-ONION", name: "Onion",          qty: 0.04, uom: "KG", rate: 80 },
+      PKG,
+    ]},
+    { name: "Paneer Butter Masala", category: "Hot Kitchen", section: "Main Course", unitCost: 92, yieldPortions: 1, materials: [
+      { code: "RM-2800-PANER", name: "Paneer",         qty: 0.08, uom: "KG", rate: 540 },
+      { code: "RM-2774-BUTTR", name: "Butter",         qty: 0.012, uom: "KG", rate: 950 },
+      { code: "RM-2790-MASLA", name: "Masala Mix",     qty: 0.008, uom: "KG", rate: 350 },
+      PKG,
+    ]},
+    { name: "Egg Curry", category: "Hot Kitchen", section: "Main Course", unitCost: 38, yieldPortions: 1, materials: [
+      { code: "RM-2820-EGG",   name: "Egg",            qty: 2, uom: "PCS", rate: 12 },
+      { code: "RM-2791-ONION", name: "Onion",          qty: 0.04, uom: "KG", rate: 80 },
+      { code: "RM-2790-MASLA", name: "Masala Mix",     qty: 0.006, uom: "KG", rate: 350 },
+      PKG,
+    ]},
+    { name: "Kashmiri Polao", category: "Hot Kitchen", section: "Main Course", unitCost: 68, yieldPortions: 1, materials: [
+      { code: "RM-2701-RICE",  name: "Polao Rice",     qty: 0.18, uom: "KG", rate: 95 },
+      { code: "RM-2841-DFRUIT",name: "Dry Fruit & Nuts", qty: 0.015, uom: "KG", rate: 900 },
+      { code: "RM-2710-GHEE",  name: "Ghee",           qty: 0.01, uom: "KG", rate: 1100 },
+      PKG,
+    ]},
+    { name: "Vegetable Khichuri", category: "Hot Kitchen", section: "Main Course", unitCost: 58, yieldPortions: 1, materials: [
+      { code: "RM-2702-PRICE", name: "Plain Rice",     qty: 0.13, uom: "KG", rate: 70 },
+      { code: "RM-2740-MOOG",  name: "Moog Dal",       qty: 0.05, uom: "KG", rate: 140 },
+      { code: "RM-2730-MIXV",  name: "Mixed Vegetables", qty: 0.06, uom: "KG", rate: 65 },
+      { code: "RM-2761-OIL",   name: "Cooking Oil",    qty: 0.006, uom: "Litre", rate: 180 },
+      PKG,
+    ]},
+    { name: "Masoor Dal", category: "Hot Kitchen", section: "Dal", unitCost: 30, yieldPortions: 1, materials: [
+      { code: "RM-2743-MSOOR", name: "Masoor Dal (Red Lentil)", qty: 0.06, uom: "KG", rate: 135 },
+      { code: "RM-2761-OIL",   name: "Cooking Oil",    qty: 0.005, uom: "Litre", rate: 180 },
+      PKG,
+    ]},
+    { name: "Firni", category: "Cold Kitchen", section: "Dessert", unitCost: 30, yieldPortions: 1, materials: [
+      { code: "RM-2880-MILK",  name: "Milk",           qty: 0.06, uom: "Litre", rate: 95 },
+      { code: "RM-2702-PRICE", name: "Plain Rice",     qty: 0.015, uom: "KG", rate: 70 },
+      { code: "RM-2890-SUGAR", name: "Sugar",          qty: 0.015, uom: "KG", rate: 130 },
+      PKG,
+    ]},
+    { name: "Fruit Custard", category: "Cold Kitchen", section: "Dessert", unitCost: 44, yieldPortions: 1, materials: [
+      { code: "RM-2840-FRUIT", name: "Mixed Fruit",    qty: 0.06, uom: "KG", rate: 280 },
+      { code: "RM-2861-CSTRD", name: "Custard Powder", qty: 0.01, uom: "KG", rate: 260 },
+      { code: "RM-2880-MILK",  name: "Milk",           qty: 0.05, uom: "Litre", rate: 95 },
+      PKG,
+    ]},
+    { name: "Shahi Tukra", category: "Bakery", section: "Dessert", unitCost: 46, yieldPortions: 1, materials: [
+      { code: "RM-2772-BREAD", name: "Sandwich Bread", qty: 2, uom: "PCS", rate: 8 },
+      { code: "RM-2880-MILK",  name: "Milk",           qty: 0.05, uom: "Litre", rate: 95 },
+      { code: "RM-2900-KHOYA", name: "Khoya",          qty: 0.02, uom: "KG", rate: 380 },
+      { code: "RM-2890-SUGAR", name: "Sugar",          qty: 0.02, uom: "KG", rate: 130 },
+      PKG,
+    ]},
+
+    // ── Combo meals (aggregate the component dishes into one order's BOM) ──
+    { name: "Jeera Polao, Chicken Korma, Kitkat Chocolate", category: "Hot Kitchen", section: "Combo", unitCost: 212, yieldPortions: 1, materials: [
+      { code: "RM-2701-RICE",  name: "Polao Rice",     qty: 0.18, uom: "KG", rate: 95 },
+      { code: "RM-2721-JEERA", name: "Cumin Seed",     qty: 0.003, uom: "KG", rate: 800 },
+      { code: "RM-2750-CHKN",  name: "Chicken",        qty: 0.10, uom: "KG", rate: 280 },
+      { code: "RM-2792-CASHW", name: "Cashew Paste",   qty: 0.01, uom: "KG", rate: 1400 },
+      { code: "RM-2910-KKAT",  name: "Kitkat Bar",     qty: 1, uom: "PCS", rate: 35 },
+      PKG,
+    ]},
+    { name: "Kashmiri Polao, Chicken Roast, Seasonal Fruit", category: "Hot Kitchen", section: "Combo", unitCost: 236, yieldPortions: 1, materials: [
+      { code: "RM-2701-RICE",  name: "Polao Rice",     qty: 0.18, uom: "KG", rate: 95 },
+      { code: "RM-2841-DFRUIT",name: "Dry Fruit & Nuts", qty: 0.012, uom: "KG", rate: 900 },
+      { code: "RM-2750-CHKN",  name: "Chicken",        qty: 0.12, uom: "KG", rate: 280 },
+      { code: "RM-2793-TANDR", name: "Tandoori Marinade", qty: 0.015, uom: "KG", rate: 480 },
+      { code: "RM-2840-FRUIT", name: "Mixed Fruit",    qty: 0.05, uom: "KG", rate: 280 },
+      PKG,
+    ]},
+    { name: "Steamed Rice, Grilled Chicken, Seasonal Fruit", category: "Hot Kitchen", section: "Combo", unitCost: 168, yieldPortions: 1, materials: [
+      { code: "RM-2702-PRICE", name: "Plain Rice",     qty: 0.18, uom: "KG", rate: 75 },
+      { code: "RM-2750-CHKN",  name: "Chicken",        qty: 0.12, uom: "KG", rate: 280 },
+      { code: "RM-2793-TANDR", name: "Tandoori Marinade", qty: 0.015, uom: "KG", rate: 480 },
+      { code: "RM-2840-FRUIT", name: "Mixed Fruit",    qty: 0.05, uom: "KG", rate: 280 },
+      PKG,
+    ]},
+  ];
+
+  return specs.map((s, idx) => {
+    const seq = String(100 + idx).padStart(3, "0");
+    const id = `BOM-MP-${seq}`;
+    const itemCode = `MP-${s.name.toUpperCase().replace(/[^A-Z0-9]+/g, "-").replace(/^-|-$/g, "")}`;
+    const bomValue = s.materials.reduce((sum, m) => sum + m.qty * m.rate, 0);
+    return {
+      id, name: s.name, components: s.materials.length, version: "v1.0",
+      yield: `${s.yieldPortions} portion${s.yieldPortions === 1 ? "" : "s"}`,
+      lastUpdated: "2026-06-01", status: "Active", date: "2026-06-01",
+      itemCode, itemName: s.name,
+      category: s.category, section: s.section, uom: "PCS", altUom: "",
+      lotSize: 1, bomValue: Math.round(bomValue * 100) / 100,
+      createdBy: "Chef Auto", bomType: "Single Output",
+      productionItems: [
+        { item: `${itemCode} - ${s.name} (PCS)`, itemType: "Finished/Trading Goods", netWeight: 0, quantity: 1, costPct: 100 },
+      ],
+      inputMaterials: s.materials.map((m) => ({
+        material: `${m.code} - ${m.name} (${m.uom})`,
+        type: m.type ?? "Raw Material",
+        excludeScrap: "No" as const,
+        altQty: 0,
+        quantity: m.qty,
+        uom: m.uom,
+        wastagePct: 0,
+        totalQty: m.qty,
+        avgRate: m.rate,
+        total: Math.round(m.qty * m.rate * 100) / 100,
+      })),
+    };
+  });
+}
 
 // Backfill defaults so existing BOMs report under Head Office Dhaka · Hot Kitchen
 export const billOfMaterials: BillOfMaterial[] = _billOfMaterialsRaw.map((b) => ({
@@ -921,19 +1525,19 @@ export const billOfMaterials: BillOfMaterial[] = _billOfMaterialsRaw.map((b) => 
 const bomAt = (i: number) => billOfMaterials[i % billOfMaterials.length].name;
 
 export const seedProductionEntries = [
-  { id: "PO-2026-000031", date: "2026-05-19", bom: bomAt(0), producedQty: 280, status: "In Preparation" },
-  { id: "PO-2026-000030", date: "2026-05-18", bom: bomAt(2), producedQty: 150, status: "Ready for QC"   },
-  { id: "PO-2026-000029", date: "2026-05-17", bom: bomAt(1), producedQty: 320, status: "Approved"       },
-  { id: "PO-2026-000028", date: "2026-05-12", bom: bomAt(0), producedQty: 250, status: "Closed"         },
-  { id: "PO-2026-000025", date: "2026-05-10", bom: bomAt(1), producedQty: 180, status: "Closed"         },
-  { id: "PO-2026-000022", date: "2026-05-08", bom: bomAt(2), producedQty: 220, status: "Closed"         },
-  { id: "PO-2026-000019", date: "2026-05-05", bom: bomAt(3), producedQty: 130, status: "Closed"         },
-  { id: "PO-2026-000016", date: "2026-05-02", bom: bomAt(4), producedQty: 80,  status: "Closed"         },
-  { id: "PO-2026-000013", date: "2026-04-28", bom: bomAt(5), producedQty: 95,  status: "Closed"         },
-  { id: "PO-2026-000010", date: "2026-04-25", bom: bomAt(0), producedQty: 310, status: "Closed"         },
-  { id: "PO-2026-000007", date: "2026-04-22", bom: bomAt(1), producedQty: 160, status: "Closed"         },
-  { id: "PO-2026-000004", date: "2026-04-18", bom: bomAt(2), producedQty: 200, status: "Closed"         },
-  { id: "PO-2026-000001", date: "2026-04-15", bom: bomAt(3), producedQty: 140, status: "Closed"         },
+  { id: "PRO-2026-000031", date: "2026-05-19", bom: bomAt(0), producedQty: 280, status: "In Preparation" },
+  { id: "PRO-2026-000030", date: "2026-05-18", bom: bomAt(2), producedQty: 150, status: "Ready for QC"   },
+  { id: "PRO-2026-000029", date: "2026-05-17", bom: bomAt(1), producedQty: 320, status: "Approved"       },
+  { id: "PRO-2026-000028", date: "2026-05-12", bom: bomAt(0), producedQty: 250, status: "Closed"         },
+  { id: "PRO-2026-000025", date: "2026-05-10", bom: bomAt(1), producedQty: 180, status: "Closed"         },
+  { id: "PRO-2026-000022", date: "2026-05-08", bom: bomAt(2), producedQty: 220, status: "Closed"         },
+  { id: "PRO-2026-000019", date: "2026-05-05", bom: bomAt(3), producedQty: 130, status: "Closed"         },
+  { id: "PRO-2026-000016", date: "2026-05-02", bom: bomAt(4), producedQty: 80,  status: "Closed"         },
+  { id: "PRO-2026-000013", date: "2026-04-28", bom: bomAt(5), producedQty: 95,  status: "Closed"         },
+  { id: "PRO-2026-000010", date: "2026-04-25", bom: bomAt(0), producedQty: 310, status: "Closed"         },
+  { id: "PRO-2026-000007", date: "2026-04-22", bom: bomAt(1), producedQty: 160, status: "Closed"         },
+  { id: "PRO-2026-000004", date: "2026-04-18", bom: bomAt(2), producedQty: 200, status: "Closed"         },
+  { id: "PRO-2026-000001", date: "2026-04-15", bom: bomAt(3), producedQty: 140, status: "Closed"         },
 ];
 
 export type ProductionEntryRow = (typeof seedProductionEntries)[number];
@@ -944,8 +1548,10 @@ export type FlightOrderStatus =
   | "Pending"
   | "Approved"
   | "Production"
+  | "Packaged"
   | "Dispatched"
-  | "Completed";
+  | "Completed"
+  | "Departed";
 
 /**
  * Status workflow for flight orders, in order. Use `nextFlightStatus` to
@@ -955,8 +1561,10 @@ export const FLIGHT_ORDER_STATUS_FLOW: FlightOrderStatus[] = [
   "Pending",
   "Approved",
   "Production",
+  "Packaged",
   "Dispatched",
   "Completed",
+  "Departed",
 ];
 
 export function nextFlightStatus(s: FlightOrderStatus): FlightOrderStatus | null {
@@ -967,7 +1575,12 @@ export function nextFlightStatus(s: FlightOrderStatus): FlightOrderStatus | null
 
 // ── Crew-meal slot helpers ──────────────────────────────────────────────────
 
-export type MealSlot = "Breakfast" | "Heavy Snacks" | "Lunch" | "Dinner";
+// `MealSlot` is a string because slots are user-configurable from the
+// Configuration → Meal Slots page (see `src/lib/meal-slot-settings.ts`).
+// Consumers should fetch the current slot list via `useMealSlots()` rather
+// than the legacy `MEAL_SLOTS` constant below — kept only for any pure (non-
+// React) caller that just needs a sensible default.
+export type MealSlot = string;
 
 export const MEAL_SLOTS: { name: MealSlot; range: string; from: number; to: number }[] = [
   { name: "Breakfast",    range: "06:00 - 11:00", from: 6,  to: 11 },
@@ -976,6 +1589,11 @@ export const MEAL_SLOTS: { name: MealSlot; range: string; from: number; to: numb
   { name: "Dinner",       range: "19:00 - 00:00", from: 19, to: 24 },
 ];
 
+/**
+ * Legacy resolver — uses the seeded defaults. Components that need to react
+ * to user-edited slot windows should call `resolveMealSlot` from
+ * `meal-slot-settings.ts` instead.
+ */
 export function getMealSlot(etd: string): MealSlot {
   const m = etd.match(/^(\d{1,2}):/);
   const h = m ? Number(m[1]) : 0;
@@ -1030,6 +1648,9 @@ export type SpecialMealEntry = {
   passengerName: string;
   seat: string;
   mealCode: string; // matches SPECIAL_MEAL_CODES.code
+  /** Who the special meal is for. Crew specials aren't tied to a named person
+   *  (no PNR/seat) — any crew member can take them. Defaults to Passenger. */
+  audience?: "Passenger" | "Crew";
 };
 
 // Each row is ONE flight. Multiple rows can share an `orderNo` — that's how
@@ -1052,6 +1673,23 @@ export type FlightOrderRow = {
   status: FlightOrderStatus;
   direction: FlightDirection;
   specialMealRoster?: SpecialMealEntry[];
+  /** Distinguishes a passenger flight order from a crew-meal order. Absent on
+   *  legacy/seed rows, which are treated as "flight". */
+  orderType?: "flight" | "crew";
+  /** Explicit round-trip link from the bulk-upload "Trip Ref" column (date-
+   *  scoped). Both legs of a round trip carry the same value, so dispatch can
+   *  pair them even when sectors are identical and they share one date's Order #.
+   *  Absent ⇒ pairing falls back to Order # + reverse-sector. */
+  pairId?: string;
+  /** Epoch ms when created in-app. Absent on seed rows, which sort below
+   *  created orders so freshly created/imported orders surface at the top. */
+  createdAt?: number;
+  /** Approver's review note when the order was returned for correction (rather
+   *  than approved/rejected). Present ⇒ the order is "Reviewed" and awaiting the
+   *  requester's amendment. Cleared when the order is re-approved/edited. */
+  reviewComment?: string;
+  reviewedBy?: string;
+  reviewedAt?: string;
 };
 
 const ROSTER_FO_001: SpecialMealEntry[] = [
@@ -1103,6 +1741,48 @@ const ROSTER_FO_007: SpecialMealEntry[] = [
   { id: "SM-210", pnr: "09DOHA", passengerName: "RUMANA AKTER",            seat: "26D", mealCode: "AVML" },
 ];
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Flight-order generator templates and helpers (declared above seedFlightOrders
+// because `const` bindings can't be referenced from the spread-call below before
+// they're initialised, even though the function declaration itself is hoisted).
+// ─────────────────────────────────────────────────────────────────────────────
+
+const INTL_TEMPLATES: { sector: string; etd: string; flightCode: string; airline: string; pax: number }[] = [
+  { sector: "DAC → DXB", etd: "10:30", flightCode: "BG-401",  airline: "Air Astra",  pax: 186 },
+  { sector: "DXB → DAC", etd: "23:45", flightCode: "BG-402",  airline: "Air Astra",  pax: 174 },
+  { sector: "DAC → LHR", etd: "14:45", flightCode: "BG-522",  airline: "Air Astra",  pax: 214 },
+  { sector: "DAC → KUL", etd: "16:20", flightCode: "VQ-901",  airline: "US-Bangla",  pax: 162 },
+  { sector: "KUL → SIN", etd: "20:40", flightCode: "VQ-902",  airline: "US-Bangla",  pax: 158 },
+  { sector: "SIN → DAC", etd: "23:55", flightCode: "VQ-903",  airline: "US-Bangla",  pax: 144 },
+  { sector: "DAC → DOH", etd: "18:10", flightCode: "BS-203",  airline: "US-Bangla",  pax: 168 },
+  { sector: "DAC → BKK", etd: "20:00", flightCode: "BS-307",  airline: "US-Bangla",  pax: 282 },
+  { sector: "DAC → DXB", etd: "02:15", flightCode: "BG-403",  airline: "Air Astra",  pax: 192 },
+  { sector: "DAC → JED", etd: "05:30", flightCode: "BG-651",  airline: "Air Astra",  pax: 220 },
+  { sector: "DAC → KUL", etd: "03:45", flightCode: "VQ-905",  airline: "US-Bangla",  pax: 168 },
+];
+
+const DOMESTIC_TEMPLATES: { sector: string; etd: string; flightCode: string; airline: string; pax: number }[] = [
+  { sector: "DAC → CGP", etd: "06:30", flightCode: "BS-141",  airline: "US-Bangla",  pax: 68 },
+  { sector: "CGP → DAC", etd: "08:30", flightCode: "BS-142",  airline: "US-Bangla",  pax: 64 },
+  { sector: "DAC → CXB", etd: "07:15", flightCode: "BS-105",  airline: "US-Bangla",  pax: 72 },
+  { sector: "DAC → ZYL", etd: "09:45", flightCode: "BS-151",  airline: "US-Bangla",  pax: 65 },
+  { sector: "DAC → JSR", etd: "11:30", flightCode: "BS-195",  airline: "US-Bangla",  pax: 60 },
+  { sector: "DAC → CXB", etd: "13:20", flightCode: "BS-165",  airline: "US-Bangla",  pax: 72 },
+  { sector: "DAC → CGP", etd: "15:40", flightCode: "BS-147",  airline: "US-Bangla",  pax: 68 },
+  { sector: "DAC → ZYL", etd: "17:20", flightCode: "BS-149",  airline: "US-Bangla",  pax: 64 },
+  { sector: "DAC → CXB", etd: "19:30", flightCode: "BS-115",  airline: "US-Bangla",  pax: 72 },
+  { sector: "DAC → JSR", etd: "21:00", flightCode: "BS-159",  airline: "US-Bangla",  pax: 60 },
+  { sector: "DAC → CGP", etd: "22:30", flightCode: "BS-143",  airline: "US-Bangla",  pax: 65 },
+  { sector: "CXB → DAC", etd: "09:45", flightCode: "BS-106",  airline: "US-Bangla",  pax: 70 },
+  { sector: "ZYL → DAC", etd: "11:00", flightCode: "BS-152",  airline: "US-Bangla",  pax: 62 },
+  { sector: "JSR → DAC", etd: "13:00", flightCode: "BS-196",  airline: "US-Bangla",  pax: 58 },
+  { sector: "CXB → DAC", etd: "15:00", flightCode: "BS-166",  airline: "US-Bangla",  pax: 70 },
+  { sector: "CGP → DAC", etd: "17:00", flightCode: "BS-148",  airline: "US-Bangla",  pax: 68 },
+  { sector: "ZYL → DAC", etd: "18:45", flightCode: "BS-150",  airline: "US-Bangla",  pax: 62 },
+  { sector: "CXB → DAC", etd: "21:00", flightCode: "BS-116",  airline: "US-Bangla",  pax: 70 },
+  { sector: "JSR → DAC", etd: "23:00", flightCode: "BS-160",  airline: "US-Bangla",  pax: 58 },
+];
+
 export const seedFlightOrders: FlightOrderRow[] = [
   // ORD-3411 — completed rotation
   { id: "FO-001", orderNo: "ORD-3411", flight: "BG-401", airline: "Air Astra", sector: "DAC → DXB", date: "2026-05-20", etd: "10:30", pax: 186, crew: 14, specialMeals: 12, status: "Completed",  direction: "Outbound", specialMealRoster: ROSTER_FO_001 },
@@ -1123,7 +1803,8 @@ export const seedFlightOrders: FlightOrderRow[] = [
   // ── Domestic short-haul (Breakfast slot 06:00-11:00)
   { id: "FO-009", orderNo: "ORD-3416", flight: "BS-141", airline: "US-Bangla", sector: "DAC → CGP", date: "2026-05-20", etd: "06:30", pax: 68,  crew: 4,  specialMeals: 2, status: "Production", direction: "Outbound" },
   { id: "FO-010", orderNo: "ORD-3416", flight: "BS-142", airline: "US-Bangla", sector: "CGP → DAC", date: "2026-05-20", etd: "08:30", pax: 64,  crew: 4,  specialMeals: 1, status: "Production", direction: "Return"   },
-  { id: "FO-011", orderNo: "ORD-3417", flight: "BS-105", airline: "US-Bangla", sector: "DAC → CXB", date: "2026-05-20", etd: "07:15", pax: 72,  crew: 4,  specialMeals: 2, status: "Approved",   direction: "Outbound" },
+  { id: "FO-011", orderNo: "ORD-3417", flight: "BS-105", airline: "US-Bangla", sector: "DAC → CXB", date: "2026-05-20", etd: "07:15", pax: 72,  crew: 4,  specialMeals: 2, status: "Approved",   direction: "Outbound", pairId: "TRIP-3417" },
+  { id: "FO-011R", orderNo: "ORD-3417", flight: "BS-106", airline: "US-Bangla", sector: "CXB → DAC", date: "2026-05-20", etd: "09:45", pax: 70,  crew: 4,  specialMeals: 2, status: "Approved",   direction: "Return",   pairId: "TRIP-3417" },
   { id: "FO-012", orderNo: "ORD-3418", flight: "BS-151", airline: "US-Bangla", sector: "DAC → ZYL", date: "2026-05-20", etd: "09:45", pax: 65,  crew: 4,  specialMeals: 1, status: "Pending",    direction: "Outbound" },
 
   // ── Domestic (Heavy Snacks 11:00-15:00)
@@ -1137,7 +1818,120 @@ export const seedFlightOrders: FlightOrderRow[] = [
   // ── Domestic (Dinner 19:00-24:00)
   { id: "FO-017", orderNo: "ORD-3423", flight: "BS-115", airline: "US-Bangla", sector: "DAC → CXB", date: "2026-05-20", etd: "19:30", pax: 72,  crew: 4,  specialMeals: 2, status: "Pending",    direction: "Outbound" },
   { id: "FO-018", orderNo: "ORD-3424", flight: "BS-159", airline: "US-Bangla", sector: "DAC → JSR", date: "2026-05-20", etd: "21:00", pax: 60,  crew: 4,  specialMeals: 1, status: "Pending",    direction: "Outbound" },
+
+  // ── Delayed flight (BS-225 in the operational schedule is flagged "Delayed").
+  // Its catering order is kept here so the dashboard "Delayed Flights" KPI can
+  // deep-link to a real, highlightable row in Order Management.
+  { id: "FO-225", orderNo: "ORD-3410", flight: "BS-225", airline: "US-Bangla", sector: "DAC → DOH", date: "2026-06-02", etd: "15:40", pax: 174, crew: 8,  specialMeals: 12, status: "Production", direction: "Outbound" },
+
+  // ── Extra dispatched orders — added for Delay Management demo (seed only).
+  { id: "FO-DSP-1", orderNo: "ORD-3425", flight: "BS-411", airline: "US-Bangla", sector: "CGP → DXB", date: "2026-05-21", etd: "18:25", pax: 162, crew: 8,  specialMeals: 6,  status: "Dispatched", direction: "Outbound" },
+  { id: "FO-DSP-2", orderNo: "ORD-3426", flight: "BG-521", airline: "Air Astra",  sector: "DAC → DOH", date: "2026-05-22", etd: "09:15", pax: 196, crew: 12, specialMeals: 14, status: "Dispatched", direction: "Outbound" },
+
+  // ── Procedurally-generated future demand ─────────────────────────────────
+  // One ORD per future date for the next 90 days, each containing 30-40
+  // flights. Deterministic so reloads produce identical data.
+  ...generateFutureFlightOrders(),
 ];
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Crew-meal orders (Crew Meals tab). Same shape as a flight order but flagged
+// `orderType: "crew"` and carrying a crew-meal count instead of passenger meals.
+// They reuse the matching flight order's number so a flight and its crew meals
+// share one Order #, and span a range of ETDs so the meal-slot grouping (from
+// each flight's departure time) shows several slots.
+// ─────────────────────────────────────────────────────────────────────────────
+export const seedCrewOrders: FlightOrderRow[] = [
+  // ORD-3411 — Air Astra Dubai rotation
+  { id: "CR-001", orderNo: "ORD-3411", flight: "BG-401", airline: "Air Astra", sector: "DAC → DXB", date: "2026-05-20", etd: "10:30", pax: 0, crew: 14, specialMeals: 0, status: "Completed",  direction: "Outbound", orderType: "crew" },
+  { id: "CR-002", orderNo: "ORD-3411", flight: "BG-402", airline: "Air Astra", sector: "DXB → DAC", date: "2026-05-20", etd: "23:45", pax: 0, crew: 14, specialMeals: 0, status: "Dispatched", direction: "Return",   orderType: "crew" },
+  // ORD-3412 — Air Astra London
+  { id: "CR-003", orderNo: "ORD-3412", flight: "BG-522", airline: "Air Astra", sector: "DAC → LHR", date: "2026-05-20", etd: "14:45", pax: 0, crew: 18, specialMeals: 0, status: "Production", direction: "Outbound", orderType: "crew" },
+  // ORD-3413 — US-Bangla KUL/SIN triangle
+  { id: "CR-004", orderNo: "ORD-3413", flight: "VQ-901", airline: "US-Bangla", sector: "DAC → KUL", date: "2026-05-20", etd: "16:20", pax: 0, crew: 12, specialMeals: 0, status: "Production", direction: "Outbound", orderType: "crew" },
+  { id: "CR-005", orderNo: "ORD-3413", flight: "VQ-902", airline: "US-Bangla", sector: "KUL → SIN", date: "2026-05-20", etd: "20:40", pax: 0, crew: 12, specialMeals: 0, status: "Production", direction: "Outbound", orderType: "crew" },
+  { id: "CR-006", orderNo: "ORD-3413", flight: "VQ-903", airline: "US-Bangla", sector: "SIN → DAC", date: "2026-05-20", etd: "23:55", pax: 0, crew: 12, specialMeals: 0, status: "Approved",   direction: "Return",   orderType: "crew" },
+  // ORD-3414 / ORD-3415 — long-haul departures
+  { id: "CR-007", orderNo: "ORD-3414", flight: "BS-203", airline: "US-Bangla", sector: "DAC → DOH", date: "2026-05-21", etd: "18:10", pax: 0, crew: 14, specialMeals: 0, status: "Approved",   direction: "Outbound", orderType: "crew" },
+  { id: "CR-008", orderNo: "ORD-3415", flight: "BS-307", airline: "US-Bangla", sector: "DAC → BKK", date: "2026-05-21", etd: "20:00", pax: 0, crew: 16, specialMeals: 0, status: "Pending",    direction: "Outbound", orderType: "crew" },
+  // ORD-3416 — CGP domestic pair (early morning slot)
+  { id: "CR-009", orderNo: "ORD-3416", flight: "BS-141", airline: "US-Bangla", sector: "DAC → CGP", date: "2026-05-20", etd: "06:30", pax: 0, crew: 4,  specialMeals: 0, status: "Production", direction: "Outbound", orderType: "crew" },
+  { id: "CR-010", orderNo: "ORD-3416", flight: "BS-142", airline: "US-Bangla", sector: "CGP → DAC", date: "2026-05-20", etd: "08:30", pax: 0, crew: 4,  specialMeals: 0, status: "Production", direction: "Return",   orderType: "crew" },
+  // Assorted domestic legs to spread across meal slots
+  { id: "CR-011", orderNo: "ORD-3417", flight: "BS-105", airline: "US-Bangla", sector: "DAC → CXB", date: "2026-05-20", etd: "07:15", pax: 0, crew: 4,  specialMeals: 0, status: "Approved",   direction: "Outbound", orderType: "crew" },
+  { id: "CR-012", orderNo: "ORD-3419", flight: "BS-195", airline: "US-Bangla", sector: "DAC → JSR", date: "2026-05-20", etd: "11:30", pax: 0, crew: 4,  specialMeals: 0, status: "Production", direction: "Outbound", orderType: "crew" },
+  { id: "CR-013", orderNo: "ORD-3420", flight: "BS-165", airline: "US-Bangla", sector: "DAC → CXB", date: "2026-05-20", etd: "13:20", pax: 0, crew: 4,  specialMeals: 0, status: "Approved",   direction: "Outbound", orderType: "crew" },
+  { id: "CR-014", orderNo: "ORD-3421", flight: "BS-147", airline: "US-Bangla", sector: "DAC → CGP", date: "2026-05-20", etd: "15:40", pax: 0, crew: 4,  specialMeals: 0, status: "Production", direction: "Outbound", orderType: "crew" },
+  { id: "CR-015", orderNo: "ORD-3423", flight: "BS-115", airline: "US-Bangla", sector: "DAC → CXB", date: "2026-05-20", etd: "19:30", pax: 0, crew: 4,  specialMeals: 0, status: "Pending",    direction: "Outbound", orderType: "crew" },
+];
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Flight-order generator
+// ─────────────────────────────────────────────────────────────────────────────
+// Builds one "ORD-NNNN" per day for 90 days starting 2026-06-01 (the system
+// "today" for this demo), each with 30-40 flight legs. Status is "Approved"
+// for the first 7 days (already in-pipeline) and "Pending" thereafter.
+// LCG-seeded by day index so the same set of rows is generated on every page
+// load — no data churn between reloads.
+// (INTL_TEMPLATES and DOMESTIC_TEMPLATES are declared above seedFlightOrders.)
+
+function makeLcg(seed: number) {
+  let state = seed >>> 0;
+  return () => {
+    state = (state * 1103515245 + 12345) & 0x7fffffff;
+    return state / 0x7fffffff;
+  };
+}
+
+function addDaysToDate(base: Date, days: number): Date {
+  const d = new Date(base);
+  d.setDate(base.getDate() + days);
+  return d;
+}
+
+function generateFutureFlightOrders(): FlightOrderRow[] {
+  const out: FlightOrderRow[] = [];
+  const startDate = new Date(2026, 5, 1); // 2026-06-01 (month is 0-indexed)
+  const DAYS = 90;
+  const APPROVED_HORIZON_DAYS = 7;
+  let foCounter = 19; // continue after FO-018; padded to 4 digits below
+
+  for (let d = 0; d < DAYS; d++) {
+    const dt = addDaysToDate(startDate, d);
+    const dateStr = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
+    const orderNo = `ORD-${3425 + d}`;
+    const rand = makeLcg(d * 31 + 7);
+    const flightCount = 30 + Math.floor(rand() * 11); // 30-40 inclusive
+    const status: FlightOrderStatus = d < APPROVED_HORIZON_DAYS ? "Approved" : "Pending";
+
+    for (let i = 0; i < flightCount; i++) {
+      const isIntl = rand() < 0.35;
+      const pool = isIntl ? INTL_TEMPLATES : DOMESTIC_TEMPLATES;
+      const tmpl = pool[Math.floor(rand() * pool.length)];
+      const paxJitter = Math.floor((rand() - 0.5) * 30);
+      const pax = Math.max(40, tmpl.pax + paxJitter);
+      const crew = isIntl ? 12 + Math.floor(rand() * 7) : 4;
+      const specialMeals = 1 + Math.floor(rand() * (isIntl ? 25 : 4));
+      const direction: FlightDirection = tmpl.sector.startsWith("DAC") ? "Outbound" : "Return";
+      const foId = `FO-${String(foCounter++).padStart(4, "0")}`;
+      out.push({
+        id: foId,
+        orderNo,
+        flight: tmpl.flightCode,
+        airline: tmpl.airline,
+        sector: tmpl.sector,
+        date: dateStr,
+        etd: tmpl.etd,
+        pax,
+        crew,
+        specialMeals,
+        status,
+        direction,
+      });
+    }
+  }
+  return out;
+}
 
 // ── Master Item Profile ──────────────────────────────────────────────────────
 // Single source of truth for items used by all modules (BOM, PR, Transfer,
@@ -1148,9 +1942,16 @@ export type ItemMaster = {
   id: string;
   code: string;
   name: string;
-  itemType: "Raw Material" | "Packaging" | "Consumable" | "Finished Good" | "Semi-Finished Good";
+  itemType: "Raw Material" | "Packaging" | "Consumable" | "Finished Good" | "Semi-Finished Good" | "Asset";
   category: string;
   subCategory: string;
+  /**
+   * Third and finest classification level, below Sub Category — the grain a
+   * storekeeper actually picks by ("Protein → Frozen → Cut / Portioned").
+   * Optional: items classified before it existed carry none, and every consumer
+   * must treat a blank as "not classified" rather than filtering the item out.
+   */
+  minorCategory?: string;
   uom: string;
   status: "Active" | "Inactive";
   currentStock?: number;
@@ -1161,14 +1962,55 @@ export type ItemMaster = {
   storage?: "Dry" | "Cold" | "Frozen";
   /** Cost price per UoM in BDT. Used to prefill rate fields across modules. */
   costPrice?: number;
+  /** Default serving weight in grams. Flows to Menu Planning meal items. */
+  weightG?: number;
+  /** Default energy per serving in kcal. Flows to Menu Planning meal items. */
+  kcal?: number;
+  /**
+   * Shelf life in days from receipt. When set, it drives the projected batch
+   * expiry (receipt date + shelfLifeDays); when unset, a category/type-based
+   * default is used. Only meaningful for batch-tracked, perishable items.
+   */
+  shelfLifeDays?: number;
   /** Per-item allocation method. Perishables → FEFO, shelf-stable → FIFO. */
   allocationMethod?: AllocationMethod;
-  /** Office that owns the default warehouse (id from `offices`). */
+  /** Primary office that owns the default warehouse (id from `offices`). Kept as
+   *  the first of `officeIds` for backward compatibility with single-location
+   *  readers. */
   officeId?: string;
-  /** Default warehouse this item is stored in (id from `warehouses`). */
+  /** Primary warehouse this item is stored in (id from `warehouses`). Kept as the
+   *  first of `warehouseIds` for backward compatibility. */
   warehouseId?: string;
+  /** All offices this item may be stocked in (ids from `offices`). `officeId`
+   *  mirrors the first entry. */
+  officeIds?: string[];
+  /** All warehouses this item may be stocked in (ids from `warehouses`), possibly
+   *  spanning multiple offices. `warehouseId` mirrors the first entry. */
+  warehouseIds?: string[];
   /** Default bin/rack/shelf location for this item. */
   binLocation?: string;
+  /**
+   * Galley Handing/Taking sheet placement — the Item Profile is the master for
+   * what the Galley Plan can load.
+   *
+   *   • galleyGroup   — the sheet TAB this item loads under ("Beverages",
+   *                     "Amenities", "Equipment", or any group configured on the
+   *                     Item Profile's Galley Item Group list). Setting it is
+   *                     what puts the item on the galley sheet at all; leaving it
+   *                     unset keeps the item off the sheet entirely.
+   *   • galleySection — the card within that tab, e.g. "Tea, Coffee & Others".
+   *                     Falls back to the group name when unset.
+   *   • galleyUnit    — sheet unit override (btl / cans / pkts); falls back to
+   *                     the item's primary `uom`.
+   *   • gallerySortOrder — position within the section (ascending, unset last).
+   *
+   * The plan reads these through lib/galley-items.ts, so tagging an item here is
+   * all it takes for the line — and a new tab, if the group is new — to appear.
+   */
+  galleyGroup?: string;
+  galleySection?: string;
+  galleyUnit?: string;
+  gallerySortOrder?: number;
   /**
    * Whether the item is tracked as discrete batches/lots (each with their own
    * expiry, cost, receipt date) or as a single non-batched stock. When false,
@@ -1189,6 +2031,24 @@ export type ItemMaster = {
    * `conversion` = number of Primary units contained in 1 of this Alt unit.
    */
   altUoms?: AltUom[];
+  /**
+   * Item capability flags — govern where the item may be actioned:
+   *   • canPurchase — item appears in purchasing pickers (Direct Receive, PR/PO).
+   *     Defaults to true for every non-Asset type (assets are managed, not bought
+   *     as stock) when unset.
+   *   • canProduce  — item may be selected as a production output. Defaults to
+   *     true for Finished / Semi-Finished Goods when unset, false otherwise.
+   * Unset (undefined) means "use the type-based default", so existing items keep
+   * working; setting the flag explicitly overrides that default.
+   */
+  canPurchase?: boolean;
+  canProduce?: boolean;
+  /**
+   * canSell — item may be sold as salvage on the Damaged Product Sales page
+   * (its Item picker only lists sellable items). Defaults to true for every
+   * non-Asset type when unset.
+   */
+  canSell?: boolean;
 };
 
 export type AltUom = {
@@ -1199,7 +2059,7 @@ export type AltUom = {
 };
 
 export const ITEM_TYPES = [
-  "Raw Material", "Packaging", "Consumable", "Finished Good", "Semi-Finished Good",
+  "Raw Material", "Packaging", "Consumable", "Finished Good", "Semi-Finished Good", "Asset",
 ] as const;
 
 export const ITEM_CATEGORIES = [
@@ -1208,7 +2068,29 @@ export const ITEM_CATEGORIES = [
 ] as const;
 
 export const ITEM_SUB_CATEGORIES = ["Fresh", "Frozen", "Dry", "Liquid"] as const;
-export const ITEM_UOMS = ["Kg", "Gm", "Litre", "ML", "Piece", "Pack", "Bottle"] as const;
+
+/**
+ * Minor Category presets — the level below Sub Category. Sub Category records
+ * the state an item is HELD in (Fresh / Frozen / Dry / Liquid); the minor level
+ * records the form it arrives and is issued in, which is what distinguishes two
+ * otherwise identical store lines (whole vs portioned chicken, powder vs paste
+ * spice). Deliberately generic so it applies across categories; the DDL also
+ * offers "+ Add new" and picks up any value already in use on a profile.
+ */
+export const ITEM_MINOR_CATEGORIES = [
+  "Whole", "Cut / Portioned", "Powder", "Paste", "Concentrate",
+  "Ready-to-Eat", "Pre-Packed", "Bulk",
+] as const;
+
+/** Category presets for the "Asset" item type (Item Configuration → Create Item). */
+export const ASSET_CATEGORIES = ["Catering", "Electronic Devices"] as const;
+
+/** Sub-category presets per Asset category. "Other" supports dynamic additions via "+ Add new". */
+export const ASSET_SUB_CATEGORIES: Record<string, readonly string[]> = {
+  "Catering": ["Chiller", "Fridge", "Trolley", "Other"],
+  "Electronic Devices": ["Laptop", "Accessories", "Software", "Other"],
+};
+export const ITEM_UOMS = ["Kg", "Gm", "Litre", "ML", "Piece", "Pack", "Bottle", "Unit"] as const;
 export const ITEM_STORAGE_OPTIONS = ["Dry", "Cold", "Frozen"] as const;
 
 /** Curated list of common Alt UOM labels — picked from the Item Profile DDL. */
@@ -1365,6 +2247,7 @@ const RAW_ITEMS: Array<Omit<ItemMaster, "id">> = [
   { code: "FG-MEAL-CCM",  name: "Crew Combo Meal",       itemType: "Finished Good", category: "Meal",      subCategory: "Frozen", uom: "Piece", status: "Active" },
   { code: "FG-MEAL-VML",  name: "Vegetarian Meal",       itemType: "Finished Good", category: "Meal",      subCategory: "Frozen", uom: "Piece", status: "Active" },
   { code: "FG-MEAL-KSH",  name: "Kosher Meal",           itemType: "Finished Good", category: "Meal",      subCategory: "Frozen", uom: "Piece", status: "Active" },
+  { code: "FG-MEAL-NSL",  name: "Nasi Lemak",            itemType: "Finished Good", category: "Meal",      subCategory: "Fresh",  uom: "Piece", status: "Active" },
 
   // ── Finished Goods · Bakery & Snacks
   { code: "FG-BK-CROIS",  name: "Croissant",             itemType: "Finished Good", category: "Bakery",    subCategory: "Fresh",  uom: "Piece", status: "Active" },
@@ -1390,6 +2273,16 @@ const RAW_ITEMS: Array<Omit<ItemMaster, "id">> = [
   { code: "FG-BV-COLA",   name: "Soft Drink (Cola)",     itemType: "Finished Good", category: "Beverage",  subCategory: "Liquid", uom: "Bottle",status: "Active" },
   { code: "FG-BV-COFB",   name: "Coffee (Black)",        itemType: "Finished Good", category: "Beverage",  subCategory: "Liquid", uom: "Piece", status: "Active" },
   { code: "FG-BV-TEAM",   name: "Tea (Milk)",            itemType: "Finished Good", category: "Beverage",  subCategory: "Liquid", uom: "Piece", status: "Active" },
+
+  // ── Asset · Catering Equipment
+  { code: "AST-CTR-TROL-FS",  name: "Full Size Meal Trolley",  itemType: "Asset", category: "Catering", subCategory: "Trolley", uom: "Piece", status: "Active", costPrice: 85000 },
+  { code: "AST-CTR-TROL-HS",  name: "Half Size Bar Trolley",   itemType: "Asset", category: "Catering", subCategory: "Trolley", uom: "Piece", status: "Active", costPrice: 55000 },
+  { code: "AST-CTR-RACK-STD", name: "Standard Oven Rack",      itemType: "Asset", category: "Catering", subCategory: "Other",   uom: "Piece", status: "Active", costPrice: 32000 },
+  { code: "AST-CTR-RACK-WID", name: "Wide Oven Rack",          itemType: "Asset", category: "Catering", subCategory: "Other",   uom: "Piece", status: "Active", costPrice: 38000 },
+  { code: "AST-CTR-GALY-HLF", name: "Galley Insert (Half)",    itemType: "Asset", category: "Catering", subCategory: "Other",   uom: "Piece", status: "Active", costPrice: 28000 },
+  { code: "AST-CTR-HOTBOX",   name: "Insulated Hot Box",       itemType: "Asset", category: "Catering", subCategory: "Other",   uom: "Piece", status: "Active", costPrice: 22000 },
+  { code: "AST-CTR-TRAY-CAB", name: "Cabin Service Tray",      itemType: "Asset", category: "Catering", subCategory: "Other",   uom: "Piece", status: "Active", costPrice: 4500  },
+  { code: "AST-CTR-CONT-ML",  name: "Meal Tray Container",     itemType: "Asset", category: "Catering", subCategory: "Other",   uom: "Piece", status: "Active", costPrice: 18000 },
 ];
 
 // Fallback cost-price tiers used to backfill items that lack an explicit price.
@@ -1431,15 +2324,15 @@ function defaultAllocationMethod(item: Omit<ItemMaster, "id">): AllocationMethod
 
 /**
  * Default batch-tracked flag. Perishables and items with meaningful expiry
- * default to batch-tracked. Shelf-stable hardware-like packaging (tape, caps,
- * straws, labels) defaults to single-item (no batch / no FIFO-FEFO).
+ * default to batch-tracked; shelf-stable stock with no expiry story is a
+ * single pooled item (no lots, no FIFO/FEFO):
+ *  - ALL Packaging (boxes, foil, cups, tape… — hardware-like, no expiry)
+ *  - Raw-material sundries in category "Other" (sugar, salt, honey)
+ * An explicit `batchTracked` on the item row still wins over this default.
  */
 function defaultBatchTracked(item: Omit<ItemMaster, "id">): boolean {
-  if (item.itemType === "Packaging") {
-    // Hardware-like packaging that doesn't carry expiry → single item
-    const singleCodes = new Set(["PK-TPE-SCH", "PK-CAP-PET", "PK-LBL-USB", "PK-LBL-MUM", "PK-STR-PLA"]);
-    if (singleCodes.has(item.code)) return false;
-  }
+  if (item.itemType === "Packaging") return false;
+  if (item.itemType === "Raw Material" && item.category === "Other") return false;
   return true;
 }
 
@@ -1453,6 +2346,42 @@ export const items: ItemMaster[] = RAW_ITEMS.map((row, i) => ({
 
 /** Active master items only (use this in pickers/DDLs by default) */
 export const activeItems: ItemMaster[] = items.filter((i) => i.status === "Active");
+
+/** Item types that are made in-house (default producible) vs. bought. */
+export const PRODUCIBLE_ITEM_TYPES: ItemMaster["itemType"][] = ["Finished Good", "Semi-Finished Good"];
+
+/**
+ * Whether an item can be purchased (shown in purchasing pickers). Explicit
+ * `canPurchase` wins; otherwise every non-Asset item is purchasable by default.
+ */
+export function itemCanPurchase(i: Pick<ItemMaster, "canPurchase" | "itemType">): boolean {
+  return i.canPurchase ?? i.itemType !== "Asset";
+}
+
+/**
+ * Whether an item can be produced (selectable as a production output). Explicit
+ * `canProduce` wins; otherwise Finished / Semi-Finished Goods default to true.
+ */
+export function itemCanProduce(i: Pick<ItemMaster, "canProduce" | "itemType">): boolean {
+  return i.canProduce ?? PRODUCIBLE_ITEM_TYPES.includes(i.itemType);
+}
+
+/**
+ * Whether an item can be sold as salvage (shown in the Damaged Product Sales
+ * item picker). Explicit `canSell` wins; otherwise every non-Asset item is
+ * sellable by default.
+ */
+export function itemCanSell(i: Pick<ItemMaster, "canSell" | "itemType">): boolean {
+  return i.canSell ?? i.itemType !== "Asset";
+}
+
+/** Unit/book cost of an equipment asset, resolved by name from the Asset item
+ *  master — the same cost basis the Stock Overview report values assets at.
+ *  Returns undefined when no matching asset item exists. */
+export function assetCostByName(name: string): number | undefined {
+  const key = name.trim().toLowerCase();
+  return items.find((i) => i.itemType === "Asset" && i.name.toLowerCase() === key)?.costPrice;
+}
 
 /** Filter items by item type (e.g. "Raw Material", "Finished Good") */
 export const itemsByType = (...types: ItemMaster["itemType"][]): ItemMaster[] =>
@@ -1485,8 +2414,11 @@ function storageForItem(it: ItemMaster): "Dry" | "Cold" | "Frozen" {
   return "Dry";
 }
 
-/** Days of shelf-life used to project a synthetic batch expiry. */
+/** Days of shelf-life used to project a synthetic batch expiry. An explicit
+ *  per-item value (set in Item Profile) wins; otherwise fall back to the
+ *  category/type-based default. */
 function shelfLifeDays(it: ItemMaster): number {
+  if (it.shelfLifeDays != null && it.shelfLifeDays > 0) return it.shelfLifeDays;
   if (it.itemType === "Packaging") return 730;
   if (it.itemType === "Consumable") return 540;
   // Raw Material varies by category / subCategory
@@ -1699,6 +2631,29 @@ export const airlines: Airline[] = [
   { id: "AIR-002", code: "ASTRA", iata: "2A", name: "Air Astra",          country: "Bangladesh", status: "Active" },
 ];
 
+// Aircraft master (fleet) — each tail number is tagged to the airline that
+// operates it (airlineId → Airline.id). `type` strings match the models used
+// across flight data so downstream logic (e.g. galley stowage) resolves them.
+export type Aircraft = {
+  id: string;
+  registration: string;   // tail number (e.g. S2-AJA)
+  type: string;           // family (e.g. ATR 72-600) — drives the loading standard
+  model?: string;         // specific model / variant designation of this airframe
+  manufacturer: string;
+  airlineId: string;      // FK → Airline.id — the operating airline
+  seats: number;
+  status: "Active" | "Inactive";
+};
+
+export const aircraftFleet: Aircraft[] = [
+  { id: "ACF-001", registration: "S2-AJA", type: "B737-800",   model: "737-8Q8",    manufacturer: "Boeing",       airlineId: "AIR-001", seats: 164, status: "Active" },
+  { id: "ACF-002", registration: "S2-AJT", type: "B737 MAX 8", model: "737-8",      manufacturer: "Boeing",       airlineId: "AIR-001", seats: 174, status: "Active" },
+  { id: "ACF-003", registration: "S2-AGA", type: "ATR 72-600", model: "ATR 72-212A", manufacturer: "ATR",         airlineId: "AIR-001", seats: 72,  status: "Active" },
+  { id: "ACF-004", registration: "S2-AGE", type: "DASH 8",     model: "DHC-8-402Q", manufacturer: "De Havilland", airlineId: "AIR-001", seats: 74,  status: "Active" },
+  { id: "ACF-005", registration: "S2-AFM", type: "A330-300",   model: "A330-343",   manufacturer: "Airbus",       airlineId: "AIR-001", seats: 436, status: "Active" },
+  { id: "ACF-006", registration: "S2-STB", type: "ATR 72-600", model: "ATR 72-212A", manufacturer: "ATR",         airlineId: "AIR-002", seats: 72,  status: "Active" },
+];
+
 export const activeAirlines = airlines.filter((a) => a.status === "Active");
 export const activeOffices   = offices.filter((o) => o.status === "Active");
 export const activeWarehouses = warehouses.filter((w) => w.status === "Active");
@@ -1707,3 +2662,9 @@ export const warehousesByOffice = (officeId: string) =>
   warehouses.filter((w) => w.officeId === officeId);
 export const activeWarehousesByOffice = (officeId: string) =>
   activeWarehouses.filter((w) => w.officeId === officeId);
+
+/** Session-local registry for ad-hoc Office/Warehouse entries created via the
+ *  "Other" → dynamic entry option on Item Configuration → Create Item.
+ *  Additive only — the predefined office/warehouse lists above are untouched. */
+export const customOfficesRegistry: Office[] = [];
+export const customWarehousesRegistry: Warehouse[] = [];

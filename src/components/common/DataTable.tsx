@@ -1,8 +1,13 @@
-import { useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Table, Input, Button } from "antd";
 import type { TableColumnType } from "antd";
-import { SearchOutlined, DownloadOutlined } from "@ant-design/icons";
+import { SearchOutlined, DownloadOutlined, PrinterOutlined } from "@ant-design/icons";
 import { toast } from "sonner";
+import { printTable } from "@/lib/list-export";
+import { useLocation } from "react-router-dom";
+import { resolveSelectedNavKey } from "@/layouts/AppLayout/navIndex";
+import { useRole } from "@/lib/roles";
+import { useAccess, canElement, can, registerElements, columnElementId } from "@/lib/access-control";
 
 /**
  * Same external API as the legacy shadcn DataTable so the 54 consumer pages
@@ -29,6 +34,9 @@ export function DataTable<T extends { id: string }>({
   pageSize = 8,
   title,
   selectable = true,
+  flashRowId,
+  bulkActions,
+  isRowSelectable,
 }: {
   columns: Column<T>[];
   data: T[];
@@ -37,9 +45,45 @@ export function DataTable<T extends { id: string }>({
   pageSize?: number;
   title?: string;
   selectable?: boolean;
+  /** Replaces the default "Bulk Approve" button in the selection toolbar.
+   *  `selectAll` ticks every row matching the current search, across pages.
+   *  Omitted on every existing page, which keeps the default behaviour. */
+  bulkActions?: (
+    selectedIds: string[],
+    clearSelection: () => void,
+    selectAll: () => void,
+    totalRows: number,
+  ) => ReactNode;
+  /** Rows this returns false for cannot be ticked, and are skipped by selectAll.
+   *  Omitted on every existing page, so all rows stay selectable by default. */
+  isRowSelectable?: (row: T) => boolean;
+  /** When set, the table jumps to the page holding this row id so a deep-link
+   *  arrival highlight (see arrival-flash) can find and flash it. */
+  flashRowId?: string;
 }) {
   const [q, setQ] = useState("");
   const [selected, setSelected] = useState<string[]>([]);
+  const [page, setPage] = useState(1);
+
+  // ── Per-role column visibility (applies to every page using DataTable) ──────
+  const { role } = useRole();
+  const access = useAccess();
+  const route = resolveSelectedNavKey(useLocation().pathname);
+
+  // Register this table's columns so they appear in User Access Control.
+  useEffect(() => {
+    registerElements(
+      route,
+      columns.map((c) => ({ id: columnElementId(String(c.key)), label: `${c.header} column`, kind: "column" as const })),
+    );
+  }, [route, columns]);
+
+  // Drop columns the current role may not view; bulk actions need "edit".
+  const visibleColumns = useMemo(
+    () => columns.filter((c) => canElement(role, route, columnElementId(String(c.key)), "view", access)),
+    [columns, role, route, access],
+  );
+  const canBulk = can(role, route, "edit", access);
 
   const filtered = useMemo(() => {
     if (!q || !searchKeys) return data;
@@ -49,13 +93,40 @@ export function DataTable<T extends { id: string }>({
     );
   }, [data, q, searchKeys]);
 
+  /** Rows that may actually be ticked — what "select all" applies to. */
+  const selectableRows = useMemo(
+    () => (isRowSelectable ? filtered.filter(isRowSelectable) : filtered),
+    [filtered, isRowSelectable],
+  );
+
+  // Deep-link arrival: jump once to the page that holds the flash target so the
+  // arrival-flash highlight can locate the row in the DOM. Runs per target id.
+  const jumpedFor = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (!flashRowId || jumpedFor.current === flashRowId) return;
+    const idx = filtered.findIndex((r) => r.id === flashRowId);
+    if (idx >= 0) {
+      setPage(Math.floor(idx / pageSize) + 1);
+      jumpedFor.current = flashRowId;
+    }
+  }, [flashRowId, filtered, pageSize]);
+
   // Translate our Column<T> shape to Ant's TableColumnType<T>.
+  // We deliberately strip `text-right` from column-level classNames so number
+  // columns (qty, count, amount) stay left-aligned for the same visual rhythm
+  // as the rest of the row. Individual cell renders can still right-align
+  // their own content via inline classes if they really need to.
+  const stripColumnAlignment = (cls?: string) => {
+    if (!cls) return undefined;
+    const next = cls.split(/\s+/).filter((c) => c !== "text-right" && c !== "text-center").join(" ");
+    return next || undefined;
+  };
   const antColumns: TableColumnType<T>[] = useMemo(() => {
-    const cols: TableColumnType<T>[] = columns.map((c) => ({
+    const cols: TableColumnType<T>[] = visibleColumns.map((c) => ({
       title: c.header,
       dataIndex: String(c.key),
       key: String(c.key),
-      className: c.className,
+      className: stripColumnAlignment(c.className),
       sorter:
         c.sortable === false
           ? undefined
@@ -80,12 +151,12 @@ export function DataTable<T extends { id: string }>({
       });
     }
     return cols;
-  }, [columns, actions]);
+  }, [visibleColumns, actions]);
 
   const exportCsv = () => {
-    const header = columns.map((c) => c.header).join(",");
+    const header = visibleColumns.map((c) => c.header).join(",");
     const rows = filtered.map((r) =>
-      columns
+      visibleColumns
         .map((c) => `"${String((r as Record<string, unknown>)[String(c.key)] ?? "")}"`)
         .join(","),
     );
@@ -97,6 +168,23 @@ export function DataTable<T extends { id: string }>({
     a.click();
     URL.revokeObjectURL(url);
     toast.success("Exported to CSV");
+  };
+
+  // Print the SAME slice Export downloads: the filtered rows, raw cell values
+  // (custom-rendered cells fall back to the underlying field, as in exportCsv).
+  const printList = () => {
+    const prettyTitle = (title || "List")
+      .replace(/[-_]/g, " ")
+      .replace(/\b\w/g, (m) => m.toUpperCase());
+    printTable({
+      title: prettyTitle,
+      fileName: title || "list",
+      meta: q.trim() ? `Search: ${q.trim()}` : "All records",
+      columns: visibleColumns.map((c) => c.header),
+      rows: filtered.map((r) =>
+        visibleColumns.map((c) => String((r as Record<string, unknown>)[String(c.key)] ?? "")),
+      ),
+    });
   };
 
   return (
@@ -127,25 +215,37 @@ export function DataTable<T extends { id: string }>({
           onChange={(e) => setQ(e.target.value)}
           style={{ flex: "1 1 200px", maxWidth: 320 }}
         />
-        {selectable && selected.length > 0 && (
+        {selectable && canBulk && selected.length > 0 && (
           <>
             <span style={{ fontSize: 13, color: "var(--color-muted-foreground)" }}>
               {selected.length} selected
             </span>
-            <Button
-              size="small"
-              onClick={() => {
-                toast.success(`Bulk action on ${selected.length} rows`);
-                setSelected([]);
-              }}
-            >
-              Bulk Approve
-            </Button>
+            {bulkActions ? (
+              bulkActions(
+                selected,
+                () => setSelected([]),
+                () => setSelected(selectableRows.map((r) => r.id)),
+                selectableRows.length,
+              )
+            ) : (
+              <Button
+                size="small"
+                onClick={() => {
+                  toast.success(`Bulk action on ${selected.length} rows`);
+                  setSelected([]);
+                }}
+              >
+                Bulk Approve
+              </Button>
+            )}
           </>
         )}
-        <div style={{ marginLeft: "auto" }}>
+        <div style={{ marginLeft: "auto", display: "flex", gap: 8 }}>
           <Button size="small" icon={<DownloadOutlined />} onClick={exportCsv}>
             Export
+          </Button>
+          <Button size="small" icon={<PrinterOutlined />} onClick={printList} title="Print the list (PDF)">
+            Print
           </Button>
         </div>
       </div>
@@ -156,6 +256,8 @@ export function DataTable<T extends { id: string }>({
         dataSource={filtered}
         size="small"
         pagination={{
+          current: page,
+          onChange: (p) => setPage(p),
           pageSize,
           showSizeChanger: false,
           showTotal: (total, range) => `Showing ${range[0]}–${range[1]} of ${total}`,
@@ -167,6 +269,9 @@ export function DataTable<T extends { id: string }>({
             ? {
                 selectedRowKeys: selected,
                 onChange: (keys) => setSelected(keys as string[]),
+                ...(isRowSelectable
+                  ? { getCheckboxProps: (row: T) => ({ disabled: !isRowSelectable(row) }) }
+                  : {}),
               }
             : undefined
         }

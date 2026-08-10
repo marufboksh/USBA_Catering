@@ -1,13 +1,21 @@
-import { createFileRoute, useNavigate } from "@tanstack/react-router";
-import { useMemo, useState, useSyncExternalStore } from "react";
+import { useNavigate } from "react-router-dom";
+import { useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from "react";
+import { usePersistedState } from "@/lib/use-persisted-state";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { DataTable, type Column } from "@/components/common/DataTable";
 import { RowActions } from "@/components/common/RowActions";
+import { rowEditors } from "@/lib/row-editors";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Card, CardContent } from "@/components/ui/card";
 import { Switch } from "@/components/ui/switch";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Badge } from "@/components/ui/badge";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import {
+  Command, CommandInput, CommandList, CommandEmpty, CommandGroup, CommandItem, CommandSeparator,
+} from "@/components/ui/command";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
   Dialog, DialogContent, DialogHeader, DialogTitle,
@@ -17,6 +25,8 @@ import {
   Plus, ArrowLeft, Save, Tag, CheckCircle, XCircle,
   ChevronRight, ChevronDown, FolderTree,
   Boxes, Upload, Download, FileSpreadsheet, Trash2, AlertTriangle, Search,
+  Layers, Package, Sparkles, CalendarClock, ArrowDownUp, Check, X,
+  type LucideIcon,
 } from "lucide-react";
 import { KpiCard } from "@/components/common/KpiCard";
 import { cn } from "@/lib/utils";
@@ -26,29 +36,43 @@ import {
   ITEM_TYPES,
   ITEM_CATEGORIES,
   ITEM_SUB_CATEGORIES,
+  ASSET_CATEGORIES,
+  ASSET_SUB_CATEGORIES,
   ITEM_UOMS,
-  ALT_UOM_OPTIONS,
   activeOffices,
   offices as ALL_OFFICES,
   activeWarehousesByOffice,
   warehouses as ALL_WAREHOUSES,
+  customOfficesRegistry,
+  customWarehousesRegistry,
   bomForItemCode,
   BOM_REQUIRED_ITEM_TYPES,
   getAllocationMethodForMaster,
+  getAllocationChoiceForMaster,
+  clearAllocationOverride,
   setAllocationMethod,
   isBatchTrackedForMaster,
-  setBatchTracked,
+  PRODUCIBLE_ITEM_TYPES,
+  itemCanPurchase,
+  itemCanProduce,
+  itemCanSell,
+  setBatchTracked as persistBatchTracked,
   subscribeAllocationMethod,
   getAllocationVersion,
   type ItemMaster,
   type AllocationMethod,
   type AltUom,
+  type Office,
+  type Warehouse,
 } from "@/lib/sample-data";
-
-export const Route = createFileRoute("/config-item")({
-  head: () => ({ meta: [{ title: "Configuration · Item" }] }),
-  component: ConfigItemPage,
-});
+import { usePrimaryUoms, useAltUoms, addPrimaryUom, addAltUom } from "@/lib/custom-uoms";
+import { getMinorCategoryOptions } from "@/lib/item-profiles";
+import { AgeingAddPanels } from "@/routes/stock-ageing";
+import { roundQty } from "@/lib/num";
+import {
+  useBatchNumberingMode, setBatchNumberingMode, generateBatchCode,
+  type BatchNumberingMode,
+} from "@/lib/batch-numbering-settings";
 
 type ItemRow = ItemMaster;
 
@@ -56,14 +80,274 @@ const CATEGORIES = ITEM_CATEGORIES;
 const SUB_CATEGORIES = ITEM_SUB_CATEGORIES;
 const UOMS = ITEM_UOMS;
 
+/** Sentinel option value used by the Category / Sub Category dropdowns to open
+ *  the inline "add new" input. */
+const ADD_NEW = "__add_new__";
+
+/** Item-code prefix per item type — auto-populated in the Create form so codes
+ *  stay consistent (RM-…, PKG-…, FG-…). */
+const ITEM_TYPE_CODE_PREFIX: Record<string, string> = {
+  "Raw Material": "RM",
+  "Packaging": "PKG",
+  "Consumable": "CNS",
+  "Finished Good": "FG",
+  "Semi-Finished Good": "SFG",
+  "Asset": "AST",
+};
+
+/** Resolve the code prefix for an item type. Custom/unknown types derive one
+ *  from their name — word initials (e.g. "Cold Beverage" → "CB"), else the
+ *  first letters (e.g. "Spice" → "SPI"). */
+function codePrefixForType(type: string): string {
+  const known = ITEM_TYPE_CODE_PREFIX[type];
+  if (known) return known;
+  const words = type.trim().split(/\s+/).filter(Boolean);
+  if (words.length > 1) return words.map((w) => w[0]).join("").toUpperCase().slice(0, 4);
+  return type.trim().toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 3) || "ITM";
+}
+
+// ── Weight ↔ UOM link-up ─────────────────────────────────────────────────────
+// The serving-weight field is stored in grams (Menu Planning reads grams), but
+// its label and entry unit follow the Primary UOM: pick Kg and the field becomes
+// "Weight (Kg)" and you type in Kg. Only mass UOMs change the basis; every other
+// unit keeps grams. Storage stays grams so downstream math is untouched.
+const WEIGHT_UNIT_GRAMS: Record<string, { label: string; grams: number }> = {
+  kg: { label: "Kg", grams: 1000 },
+  gm: { label: "g", grams: 1 },
+  g: { label: "g", grams: 1 },
+  gram: { label: "g", grams: 1 },
+  grams: { label: "g", grams: 1 },
+};
+
+/** Display label for the weight field given the Primary UOM (e.g. "Kg", "g"). */
+function weightUnitLabel(uom: string): string {
+  return WEIGHT_UNIT_GRAMS[uom.trim().toLowerCase()]?.label ?? "g";
+}
+
+/** Grams per one unit of the weight field's entry unit (Kg → 1000, else 1). */
+function weightGramsPerUnit(uom: string): number {
+  return WEIGHT_UNIT_GRAMS[uom.trim().toLowerCase()]?.grams ?? 1;
+}
+
 const selectCls =
   "w-full mt-1 h-9 rounded-md border border-input bg-background px-3 text-sm shadow-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
 
+/** Selectable option card — a radio choice rendered as an icon + title + blurb.
+ *  Shared by the Stock Tracking and Allocation Method pickers. */
+function OptionCard({
+  icon: Icon, title, desc, active, onSelect,
+}: {
+  icon: LucideIcon;
+  title: string;
+  desc: string;
+  active: boolean;
+  onSelect: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      role="radio"
+      aria-checked={active}
+      onClick={onSelect}
+      className={cn(
+        "group relative flex flex-col gap-1.5 rounded-lg border p-3 text-left transition-all",
+        active
+          ? "border-primary ring-1 ring-primary bg-primary/5 shadow-sm"
+          : "border-input bg-background hover:border-primary/40 hover:bg-muted/40",
+      )}
+    >
+      <div className="flex items-center gap-2">
+        <span
+          className={cn(
+            "flex h-7 w-7 shrink-0 items-center justify-center rounded-md",
+            active ? "bg-primary text-primary-foreground" : "bg-muted text-muted-foreground group-hover:text-foreground",
+          )}
+        >
+          <Icon className="h-4 w-4" />
+        </span>
+        <span className={cn("text-sm font-semibold", active ? "text-primary" : "text-foreground")}>{title}</span>
+        {active && <Check className="ml-auto h-4 w-4 shrink-0 text-primary" />}
+      </div>
+      <span className="text-[11px] leading-relaxed text-muted-foreground">{desc}</span>
+    </button>
+  );
+}
 
-function ConfigItemPage() {
-  const [rows, setRows] = useState<ItemRow[]>(MASTER_ITEMS);
+const STOCK_TRACKING_OPTIONS = [
+  { value: true,  title: "Batch-Tracked", icon: Layers,  desc: "Each receipt is a discrete lot with its own expiry & cost. FIFO/FEFO controls which lot drains first." },
+  { value: false, title: "Single Item",   icon: Package, desc: "One pooled bucket — no batch numbers, no expiry, no FIFO/FEFO. Best for shelf-stable hardware." },
+] as const;
+
+const ALLOCATION_OPTIONS = [
+  { value: "Auto", title: "Auto", icon: Sparkles,      desc: "FEFO for perishables, FIFO for shelf-stable goods — picked from the item category." },
+  { value: "FEFO", title: "FEFO", icon: CalendarClock, desc: "Drains the lot with the earliest expiry first." },
+  { value: "FIFO", title: "FIFO", icon: ArrowDownUp,   desc: "Drains the earliest-received lot first." },
+] as const;
+
+/** Item capability checkboxes — "Can be Purchased" / "Can be Produced". These
+ *  govern where the item may be actioned: purchasable items appear in purchasing
+ *  pickers (Direct Receive / PR / PO); producible items can be a production
+ *  output. Shared by the Create and Edit forms. */
+function CapabilityChecks({
+  canPurchase, canProduce, canSell, onPurchase, onProduce, onSell,
+}: {
+  canPurchase: boolean;
+  canProduce: boolean;
+  canSell: boolean;
+  onPurchase: (v: boolean) => void;
+  onProduce: (v: boolean) => void;
+  onSell: (v: boolean) => void;
+}) {
+  return (
+    <div>
+      <Label className="text-xs uppercase tracking-wider text-muted-foreground">Item Actions</Label>
+      <div className="mt-2 flex flex-wrap items-center gap-x-8 gap-y-3">
+        <label className="flex items-center gap-2 cursor-pointer select-none">
+          <Checkbox checked={canProduce} onCheckedChange={(v) => onProduce(v === true)} />
+          <span className="text-sm font-medium">Can be Produced</span>
+        </label>
+        <label className="flex items-center gap-2 cursor-pointer select-none">
+          <Checkbox checked={canPurchase} onCheckedChange={(v) => onPurchase(v === true)} />
+          <span className="text-sm font-medium">Can be Purchased</span>
+        </label>
+        <label className="flex items-center gap-2 cursor-pointer select-none">
+          <Checkbox checked={canSell} onCheckedChange={(v) => onSell(v === true)} />
+          <span className="text-sm font-medium">Can be Sold</span>
+        </label>
+      </div>
+      <div className="mt-1.5 text-[11px] text-muted-foreground leading-relaxed">
+        <span className="font-semibold text-foreground">Can be Purchased</span> lets the item be received/ordered in Local Purchase (Direct Receive, PR, PO).
+        <span className="font-semibold text-foreground"> Can be Produced</span> lets it be chosen as a production output.
+        <span className="font-semibold text-foreground"> Can be Sold</span> lets it be sold as salvage on the Damaged Product Sales page.
+      </div>
+    </div>
+  );
+}
+
+
+type LocationOption = { id: string; code: string; name: string };
+
+/** Searchable, checkable multi-select for Offices / Warehouses. Renders the
+ *  chosen entries as removable chips and supports inline "Add new". Shared by the
+ *  Create form's location pickers. */
+function LocationMultiSelect({
+  label, placeholder, emptyPlaceholder, entity, options, selectedIds, onToggle, onAddNew, disabled,
+}: {
+  label: string;
+  placeholder: string;
+  emptyPlaceholder?: string;
+  entity: string;
+  options: LocationOption[];
+  selectedIds: string[];
+  onToggle: (id: string) => void;
+  onAddNew?: (name: string) => void;
+  disabled?: boolean;
+}) {
+  const [open, setOpen] = useState(false);
+  const [adding, setAdding] = useState(false);
+  const [draft, setDraft] = useState("");
+  const selected = options.filter((o) => selectedIds.includes(o.id));
+
+  const commitAdd = () => {
+    const v = draft.trim();
+    if (!v) { toast.error(`Enter a ${entity} name.`); return; }
+    onAddNew?.(v);
+    setDraft("");
+    setAdding(false);
+  };
+
+  return (
+    <div>
+      <Label className="text-xs uppercase tracking-wider text-muted-foreground">{label}</Label>
+      <Popover open={open} onOpenChange={(o) => { setOpen(o); if (!o) setAdding(false); }}>
+        <PopoverTrigger asChild>
+          <button
+            type="button"
+            disabled={disabled}
+            className={cn(selectCls, "flex items-center justify-between gap-2 text-left", disabled && "opacity-50 cursor-not-allowed")}
+          >
+            <span className={cn("truncate", selected.length === 0 && "text-muted-foreground")}>
+              {selected.length === 0
+                ? (disabled ? (emptyPlaceholder ?? placeholder) : placeholder)
+                : `${selected.length} ${entity}${selected.length === 1 ? "" : "s"} selected`}
+            </span>
+            <ChevronDown className="h-4 w-4 shrink-0 opacity-50" />
+          </button>
+        </PopoverTrigger>
+        <PopoverContent className="w-[--radix-popover-trigger-width] p-0" align="start">
+          <Command>
+            <CommandInput placeholder={`Search ${entity}…`} />
+            <CommandList>
+              <CommandEmpty>No {entity} found.</CommandEmpty>
+              <CommandGroup>
+                {options.map((o) => {
+                  const on = selectedIds.includes(o.id);
+                  return (
+                    <CommandItem key={o.id} value={`${o.code} ${o.name}`} onSelect={() => onToggle(o.id)}>
+                      <Checkbox checked={on} className="pointer-events-none" />
+                      <span className="truncate">{o.code} — {o.name}</span>
+                      {on && <Check className="ml-auto h-4 w-4 text-primary" />}
+                    </CommandItem>
+                  );
+                })}
+              </CommandGroup>
+              {onAddNew && (
+                <>
+                  <CommandSeparator />
+                  <div className="p-1">
+                    {adding ? (
+                      <div className="flex items-center gap-1.5">
+                        <Input
+                          autoFocus
+                          value={draft}
+                          onChange={(e) => setDraft(e.target.value)}
+                          onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); commitAdd(); } }}
+                          placeholder={`New ${entity} name`}
+                          className="h-8"
+                        />
+                        <Button type="button" size="sm" onClick={commitAdd}>Add</Button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setAdding(true)}
+                        className="flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-sm text-muted-foreground hover:bg-accent hover:text-foreground"
+                      >
+                        <Plus className="h-4 w-4" /> Add new {entity}…
+                      </button>
+                    )}
+                  </div>
+                </>
+              )}
+            </CommandList>
+          </Command>
+        </PopoverContent>
+      </Popover>
+      {selected.length > 0 && (
+        <div className="mt-2 flex flex-wrap gap-1.5">
+          {selected.map((o) => (
+            <Badge key={o.id} variant="secondary" className="gap-1 pr-1 font-normal">
+              <span className="font-mono text-[10px]">{o.code}</span>
+              <button
+                type="button"
+                onClick={() => onToggle(o.id)}
+                className="inline-flex h-3.5 w-3.5 items-center justify-center rounded-full hover:bg-foreground/15"
+                aria-label={`Remove ${o.name}`}
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </Badge>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default function ConfigItemPage() {
+  const [rows, setRows] = usePersistedState<ItemRow[]>("config-item-rows", MASTER_ITEMS);
   const [view, setView] = useState<"list" | "create">("list");
-  const [tab, setTab] = useState<"items" | "category">("items");
+  const [tab, setTab] = useState<"items" | "category" | "ageing" | "alert">("items");
   const [openingOpen, setOpeningOpen] = useState(false);
   const [bulkOpen, setBulkOpen] = useState(false);
 
@@ -107,7 +391,7 @@ function ConfigItemPage() {
         title="Item Configuration"
         subtitle="Master list of raw materials, packaging, consumables and finished goods used across the kitchen"
         actions={
-          tab === "items" ? (
+          tab !== "category" ? (
             <div className="flex items-center gap-2">
               {view === "list" && (
                 <>
@@ -121,7 +405,15 @@ function ConfigItemPage() {
               )}
               <Button
                 variant={view === "create" ? "outline" : "default"}
-                onClick={() => setView(view === "create" ? "list" : "create")}
+                onClick={() => {
+                  if (view === "create") {
+                    // Leaving Create Item also closes its Ageing / Alert sub-tabs.
+                    setView("list");
+                    setTab("items");
+                  } else {
+                    setView("create");
+                  }
+                }}
               >
                 {view === "create" ? <><ArrowLeft className="h-4 w-4 mr-1" /> Back</> : <><Plus className="h-4 w-4 mr-1" /> Create Item</>}
               </Button>
@@ -148,20 +440,41 @@ function ConfigItemPage() {
         }}
       />
 
-      <Tabs value={tab} onValueChange={(v) => setTab(v as "items" | "category")} className="space-y-4">
-        <TabsList className="h-auto bg-transparent p-0 border-b border-border w-full justify-start rounded-none">
+      <Tabs value={tab} onValueChange={(v) => setTab(v as "items" | "category" | "ageing" | "alert")} className="space-y-5">
+        <TabsList className="h-auto gap-6 bg-transparent p-0 pt-2 border-b border-border w-full justify-start rounded-none">
           <TabsTrigger
             value="items"
-            className="text-xs uppercase tracking-wider rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent data-[state=active]:text-primary data-[state=active]:shadow-none px-4 pb-3"
+            className="text-xs uppercase tracking-wider rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent data-[state=active]:text-primary data-[state=active]:shadow-none px-1 pb-3"
           >
             Item Profile
           </TabsTrigger>
-          <TabsTrigger
-            value="category"
-            className="text-xs uppercase tracking-wider rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent data-[state=active]:text-primary data-[state=active]:shadow-none px-4 pb-3"
-          >
-            Category
-          </TabsTrigger>
+          {/* Category is a list-view tab — hidden inside the Create Item flow. */}
+          {view !== "create" && (
+            <TabsTrigger
+              value="category"
+              className="text-xs uppercase tracking-wider rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent data-[state=active]:text-primary data-[state=active]:shadow-none px-1 pb-3"
+            >
+              Category
+            </TabsTrigger>
+          )}
+          {/* Only inside the Create Item flow — ageing entry moved here from
+              Stock Ageing & Alerts. */}
+          {view === "create" && (
+            <>
+              <TabsTrigger
+                value="ageing"
+                className="text-xs uppercase tracking-wider rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent data-[state=active]:text-primary data-[state=active]:shadow-none px-1 pb-3"
+              >
+                Ageing Record
+              </TabsTrigger>
+              <TabsTrigger
+                value="alert"
+                className="text-xs uppercase tracking-wider rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent data-[state=active]:text-primary data-[state=active]:shadow-none px-1 pb-3"
+              >
+                Alert Configuration
+              </TabsTrigger>
+            </>
+          )}
         </TabsList>
 
         <TabsContent value="items" className="mt-0">
@@ -172,7 +485,8 @@ function ConfigItemPage() {
                 <KpiCard label="Active" value={activeCount} icon={CheckCircle} tone="success" />
                 <KpiCard label="Inactive" value={rows.length - activeCount} icon={XCircle} tone="warning" />
               </div>
-              <ItemList data={rows} onToggle={toggle} />
+              <BatchNumberingSetting />
+              <ItemList data={rows} onToggle={toggle} editors={rowEditors(setRows)} />
             </>
           ) : (
             <ItemCreate nextId={`ITM-${String(rows.length + 1).padStart(3, "0")}`} onSave={add} />
@@ -181,6 +495,14 @@ function ConfigItemPage() {
 
         <TabsContent value="category" className="mt-0">
           <CategoryManager items={rows} />
+        </TabsContent>
+
+        <TabsContent value="ageing" className="mt-0">
+          <AgeingAddPanels panel="record" onClose={() => setTab("items")} />
+        </TabsContent>
+
+        <TabsContent value="alert" className="mt-0">
+          <AgeingAddPanels panel="config" onClose={() => setTab("items")} />
         </TabsContent>
       </Tabs>
     </>
@@ -411,99 +733,171 @@ function TreeNode({
   );
 }
 
-function MethodToggle({ master }: { master: ItemRow }) {
-  const current = getAllocationMethodForMaster(master.id);
-  const batched = isBatchTrackedForMaster(master.id);
-
-  if (!batched) {
-    return (
-      <span
-        className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold border border-border bg-muted/40 text-muted-foreground"
-        title="Single-item — FIFO/FEFO not applicable."
-      >
-        N/A
-      </span>
-    );
-  }
-
-  const setMethod = (m: AllocationMethod) => {
-    if (m === current) return;
-    setAllocationMethod(master.id, m);
-    toast.success(`${master.name} switched to ${m}.`);
+// Global batch-code numbering policy for all batch-tracked items — Manual (the
+// receiver types the batch/LOT no) or Auto (the system generates it on receipt).
+function BatchNumberingSetting() {
+  const mode = useBatchNumberingMode();
+  const set = (next: BatchNumberingMode) => {
+    if (next === mode) return;
+    setBatchNumberingMode(next);
+    toast.success(`Batch codes are now ${next === "auto" ? "auto-generated" : "entered manually"}.`);
   };
   return (
-    <div
-      className="inline-flex items-center rounded-md border border-input bg-background p-0.5 shadow-sm"
-      role="group"
-      aria-label={`Allocation method for ${master.name}`}
-    >
-      {(["FEFO", "FIFO"] as const).map((m) => {
-        const active = current === m;
-        return (
-          <button
-            key={m}
-            type="button"
-            onClick={() => setMethod(m)}
-            className={cn(
-              "px-2 py-0.5 text-[10px] font-semibold rounded-sm transition-colors",
-              active
-                ? "bg-primary/10 text-primary"
-                : "text-muted-foreground hover:text-foreground",
-            )}
-            title={m === "FEFO" ? "First-Expiry-First-Out" : "First-In-First-Out"}
-          >
-            {m}
-          </button>
-        );
-      })}
+    <div className="mb-4 rounded-lg border border-border bg-card p-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0">
+          <div className="flex items-center gap-2">
+            <Layers className="h-4 w-4 text-primary shrink-0" />
+            <span className="text-sm font-semibold">Batch Code Numbering</span>
+          </div>
+          <p className="text-xs text-muted-foreground mt-0.5">
+            Applies to every batch-tracked item on receipt.{" "}
+            {mode === "auto"
+              ? <>System generates the code (e.g. <span className="font-mono">{generateBatchCode()}</span>); the receiver enters only the expiry.</>
+              : <>The receiver types the batch / LOT number.</>}
+          </p>
+        </div>
+        <div
+          className="inline-flex items-center rounded-md border border-input bg-background p-0.5 shadow-sm shrink-0"
+          role="group"
+          aria-label="Batch code numbering mode"
+        >
+          {([
+            { label: "Manual", value: "manual" as const },
+            { label: "Auto-generate", value: "auto" as const },
+          ]).map((opt) => {
+            const active = mode === opt.value;
+            return (
+              <button
+                key={opt.value}
+                type="button"
+                onClick={() => set(opt.value)}
+                className={cn(
+                  "px-3 py-1 text-xs font-semibold rounded-sm transition-colors",
+                  active ? "bg-primary/10 text-primary" : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                {opt.label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
     </div>
   );
 }
 
-function BatchToggle({ master }: { master: ItemRow }) {
-  const current = isBatchTrackedForMaster(master.id);
-  const toggle = (next: boolean) => {
-    if (next === current) return;
-    setBatchTracked(master.id, next);
-    toast.success(`${master.name} is now ${next ? "batch-tracked" : "a single item"}.`);
-  };
+/** Read-only Item profile shown by the row "View" action — a sectioned profile
+ *  (header + grouped attributes) instead of the generic flat field dump. Mirrors
+ *  the Edit form's grouping and reads derived allocation / batch-tracking from the
+ *  same source the table uses, so the view stays truthful. */
+function ItemProfileView({ row }: { row: ItemRow }) {
+  const active = row.status === "Active";
+  const allocation = getAllocationMethodForMaster(row.id);
+  const batchTracked = isBatchTrackedForMaster(row.id);
+
+  const findWh = (id: string) =>
+    ALL_WAREHOUSES.find((w) => w.id === id) ?? customWarehousesRegistry.find((w) => w.id === id);
+  const findOff = (id: string) =>
+    ALL_OFFICES.find((o) => o.id === id) ?? customOfficesRegistry.find((o) => o.id === id);
+
+  // Prefer the multi-location arrays; fall back to the legacy single fields.
+  const whIds = row.warehouseIds?.length ? row.warehouseIds : (row.warehouseId ? [row.warehouseId] : []);
+  const whs = whIds.map(findWh).filter(Boolean) as Warehouse[];
+  const offIds = row.officeIds?.length
+    ? row.officeIds
+    : (row.officeId ? [row.officeId] : whs.map((w) => w.officeId));
+  const offs = Array.from(new Set(offIds)).map(findOff).filter(Boolean) as Office[];
+  const hasLocation = offs.length > 0 || whs.length > 0 || !!row.binLocation;
+
+  const Field = ({ label, children }: { label: string; children?: ReactNode }) => (
+    <div className="min-w-0">
+      <div className="text-[10px] uppercase tracking-wider text-muted-foreground font-medium">{label}</div>
+      <div className="text-sm font-medium mt-0.5 break-words">{children == null || children === "" ? "—" : children}</div>
+    </div>
+  );
+  const Section = ({ title, children }: { title: string; children: ReactNode }) => (
+    <div>
+      <div className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground mb-2">{title}</div>
+      <div className="grid grid-cols-2 sm:grid-cols-3 gap-x-4 gap-y-3 rounded-lg border border-border bg-muted/30 p-4">
+        {children}
+      </div>
+    </div>
+  );
+
   return (
-    <div
-      className="inline-flex items-center rounded-md border border-input bg-background p-0.5 shadow-sm"
-      role="group"
-      aria-label={`Batch tracking for ${master.name}`}
-    >
-      {([
-        { label: "Batch",  value: true  },
-        { label: "Single", value: false },
-      ] as const).map((opt) => {
-        const active = current === opt.value;
-        return (
-          <button
-            key={String(opt.value)}
-            type="button"
-            onClick={() => toggle(opt.value)}
-            className={cn(
-              "px-2 py-0.5 text-[10px] font-semibold rounded-sm transition-colors",
-              active
-                ? "bg-primary/10 text-primary"
-                : "text-muted-foreground hover:text-foreground",
-            )}
-            title={
-              opt.value
-                ? "Tracked as discrete batches with expiry, FIFO/FEFO applies"
-                : "Single non-batched stock; no batch lot, no FIFO/FEFO"
-            }
-          >
-            {opt.label}
-          </button>
-        );
-      })}
+    <div className="space-y-5">
+      {/* Header — item identity at a glance */}
+      <div className="flex items-start justify-between gap-4 border-b border-border pb-4">
+        <div className="min-w-0">
+          <div className="flex items-center gap-2 flex-wrap">
+            <h3 className="text-lg font-bold truncate">{row.name}</h3>
+            <span className={cn(
+              "inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold",
+              active ? "bg-success/10 text-success" : "bg-muted text-muted-foreground",
+            )}>
+              {active ? <CheckCircle className="h-3 w-3" /> : <XCircle className="h-3 w-3" />} {row.status}
+            </span>
+          </div>
+          <div className="text-xs text-muted-foreground mt-1 flex items-center gap-2 flex-wrap">
+            <span className="font-mono">{row.code}</span>
+            <span>·</span>
+            <span>{row.itemType}</span>
+          </div>
+        </div>
+        <div className="shrink-0 text-right">
+          <div className="text-[10px] uppercase tracking-wider text-muted-foreground">Item ID</div>
+          <div className="font-mono text-sm font-semibold">{row.id}</div>
+        </div>
+      </div>
+
+      <Section title="Classification">
+        <Field label="Category">{row.category}</Field>
+        <Field label="Sub Category">{row.subCategory}</Field>
+        <Field label="Minor Category">{row.minorCategory}</Field>
+        <Field label="Primary UOM">{row.uom}</Field>
+        <Field label="Can be Produced">{itemCanProduce(row) ? "Yes" : "No"}</Field>
+        <Field label="Can be Purchased">{itemCanPurchase(row) ? "Yes" : "No"}</Field>
+        <Field label="Can be Sold">{itemCanSell(row) ? "Yes" : "No"}</Field>
+      </Section>
+
+      <Section title="Costing & Nutrition">
+        <Field label="Cost Price">{row.costPrice != null ? `৳ ${row.costPrice}` : ""}</Field>
+        <Field label="Weight">{row.weightG ? `${roundQty(row.weightG / weightGramsPerUnit(row.uom ?? ""))} ${weightUnitLabel(row.uom ?? "")}` : ""}</Field>
+        <Field label="Energy">{row.kcal ? `${row.kcal} kcal` : ""}</Field>
+      </Section>
+
+      <Section title="Inventory & Tracking">
+        <Field label="Allocation Method">{allocation}</Field>
+        <Field label="Batch Tracked">{batchTracked ? "Yes" : "No"}</Field>
+        <Field label="Shelf Life">{row.shelfLifeDays ? `${row.shelfLifeDays} day${row.shelfLifeDays === 1 ? "" : "s"}` : ""}</Field>
+        <Field label="Storage">{row.storage}</Field>
+        {row.currentStock != null && <Field label="Current Stock">{`${row.currentStock} ${row.uom}`}</Field>}
+        {row.reorderLevel != null && <Field label="Reorder Level">{`${row.reorderLevel} ${row.uom}`}</Field>}
+      </Section>
+
+      {hasLocation && (
+        <Section title="Default Location">
+          <Field label={offs.length > 1 ? "Offices" : "Office"}>
+            {offs.length ? offs.map((o) => `${o.code} — ${o.name}`).join(", ") : ""}
+          </Field>
+          <Field label={whs.length > 1 ? "Warehouses" : "Warehouse"}>
+            {whs.length ? whs.map((w) => `${w.code} — ${w.name}`).join(", ") : ""}
+          </Field>
+          <Field label="Bin">{row.binLocation}</Field>
+        </Section>
+      )}
     </div>
   );
 }
 
-function ItemList({ data, onToggle }: { data: ItemRow[]; onToggle: (id: string) => void }) {
+function ItemList({
+  data, onToggle, editors,
+}: {
+  data: ItemRow[];
+  onToggle: (id: string) => void;
+  editors: { onSave: (u: Record<string, unknown>) => void; onDelete: (u: Record<string, unknown>) => void };
+}) {
   // Re-render the table when any item's FIFO/FEFO override changes.
   useSyncExternalStore(subscribeAllocationMethod, getAllocationVersion, getAllocationVersion);
   const navigate = useNavigate();
@@ -514,6 +908,18 @@ function ItemList({ data, onToggle }: { data: ItemRow[]; onToggle: (id: string) 
     { key: "name", header: "Item Name" },
     { key: "itemType", header: "Type" },
     { key: "category", header: "Category" },
+    {
+      key: "subCategory",
+      header: "Sub Category",
+      render: (r) =>
+        r.subCategory ? r.subCategory : <span className="text-muted-foreground text-xs">—</span>,
+    },
+    {
+      key: "minorCategory",
+      header: "Minor Category",
+      render: (r) =>
+        r.minorCategory ? r.minorCategory : <span className="text-muted-foreground text-xs">—</span>,
+    },
     {
       key: "uom",
       header: "UOM",
@@ -532,76 +938,14 @@ function ItemList({ data, onToggle }: { data: ItemRow[]; onToggle: (id: string) 
       ),
     },
     {
-      key: "code" as keyof ItemRow,
-      header: "BOM",
-      render: (r) => {
-        const requiresBom = BOM_REQUIRED_ITEM_TYPES.includes(r.itemType);
-        if (!requiresBom) return <span className="text-muted-foreground text-xs">—</span>;
-        const bom = bomForItemCode(r.code);
-        if (bom) {
-          return (
-            <button
-              type="button"
-              onClick={() => navigate({ to: "/bom" })}
-              className="inline-flex items-center gap-1.5 rounded border border-success/30 bg-success/5 px-1.5 py-0.5 text-[10px] font-semibold text-success hover:bg-success/10"
-              title={`Linked to ${bom.name} (${bom.version})`}
-            >
-              <CheckCircle className="h-3 w-3" />
-              <span className="font-mono">{bom.id}</span>
-            </button>
-          );
-        }
-        return (
-          <div className="flex items-center gap-1.5">
-            <span className="inline-flex items-center gap-1 rounded border border-destructive/30 bg-destructive/5 px-1.5 py-0.5 text-[10px] font-semibold text-destructive">
-              <AlertTriangle className="h-3 w-3" /> Missing
-            </span>
-            <button
-              type="button"
-              onClick={() => navigate({ to: "/bom" })}
-              className="text-[10px] font-semibold text-primary hover:underline"
-            >
-              Create BOM
-            </button>
-          </div>
-        );
-      },
-    },
-    {
-      key: "warehouseId" as keyof ItemRow,
-      header: "Office / Warehouse",
-      render: (r) => {
-        const wh = r.warehouseId ? ALL_WAREHOUSES.find((w) => w.id === r.warehouseId) : undefined;
-        const officeId = r.officeId ?? wh?.officeId;
-        const off = officeId ? ALL_OFFICES.find((o) => o.id === officeId) : undefined;
-        if (!off && !wh) return <span className="text-muted-foreground text-xs">—</span>;
-        return (
-          <div className="text-xs leading-tight">
-            <div>{off ? `${off.code} — ${off.name}` : <span className="text-muted-foreground">—</span>}</div>
-            <div className="text-muted-foreground">{wh ? `${wh.code} — ${wh.name}` : "—"}</div>
-          </div>
-        );
-      },
-    },
-    {
-      key: "binLocation",
-      header: "Bin",
+      key: "currentStock",
+      header: "Current Stock",
       render: (r) =>
-        r.binLocation ? (
-          <span className="font-mono text-[11px]">{r.binLocation}</span>
+        r.currentStock != null ? (
+          <span className="tabular-nums">{roundQty(r.currentStock)} <span className="text-muted-foreground text-xs">{r.uom}</span></span>
         ) : (
           <span className="text-muted-foreground text-xs">—</span>
         ),
-    },
-    {
-      key: "batchTracked" as keyof ItemRow,
-      header: "Tracking",
-      render: (r) => <BatchToggle master={r} />,
-    },
-    {
-      key: "allocationMethod" as keyof ItemRow,
-      header: "Method",
-      render: (r) => <MethodToggle master={r} />,
     },
     {
       key: "status",
@@ -624,21 +968,514 @@ function ItemList({ data, onToggle }: { data: ItemRow[]; onToggle: (id: string) 
       title="items"
       data={data}
       columns={cols}
-      searchKeys={["id", "code", "name", "itemType", "category"]}
+      searchKeys={["id", "code", "name", "itemType", "category", "subCategory", "minorCategory"]}
       selectable={false}
-      actions={(r) => <RowActions row={r} actions={["view", "edit", "print"]} />}
+      actions={(r) => (
+        <RowActions
+          row={r}
+          actions={["view", "edit", "print"]}
+          onSave={editors.onSave}
+          detail={<ItemProfileView row={r} />}
+          editDetail={({ save, close }) => <ItemEditForm row={r} onSubmit={save} onClose={close} />}
+        />
+      )}
     />
+  );
+}
+
+/** Edit form shown inside the row-actions modal — mirrors the Create Item
+ *  layout (sectioned fields, inline "+ Add new" category/sub-category) but
+ *  pre-filled from the selected row. */
+function ItemEditForm({
+  row, onSubmit, onClose,
+}: {
+  row: ItemRow;
+  onSubmit: (patch: Record<string, unknown>) => void;
+  onClose: () => void;
+}) {
+  const [code, setCode] = useState(row.code ?? "");
+  const [name, setName] = useState(row.name ?? "");
+  const [itemType, setItemType] = useState<string>(row.itemType ?? ITEM_TYPES[0]);
+  const [category, setCategory] = useState(row.category ?? "");
+  const [subCategory, setSubCategory] = useState(row.subCategory ?? "");
+  const [minorCategory, setMinorCategory] = useState(row.minorCategory ?? "");
+  const [uom, setUom] = useState<string>(row.uom ?? UOMS[0]);
+  const [status, setStatus] = useState<string>(row.status ?? "Active");
+  const [costPrice, setCostPrice] = useState(String(row.costPrice ?? ""));
+  // weightVal is shown/edited in the Primary UOM's basis (Kg / g); stored grams
+  // (row.weightG) are converted in for display and back out on save.
+  const [weightVal, setWeightVal] = useState(() =>
+    row.weightG == null ? "" : String(roundQty(row.weightG / weightGramsPerUnit(row.uom ?? UOMS[0]))),
+  );
+  const [kcal, setKcal] = useState(String(row.kcal ?? ""));
+  const [shelfLife, setShelfLife] = useState(String(row.shelfLifeDays ?? ""));
+  const [allocation, setAllocation] = useState<"Auto" | AllocationMethod>(getAllocationChoiceForMaster(row.id));
+  const [batchTracked, setBatchTracked] = useState(isBatchTrackedForMaster(row.id));
+  // Capability flags — seed from the row's effective values (explicit flag, else
+  // the type-based default) so the checkboxes reflect the current behaviour.
+  const [canPurchase, setCanPurchase] = useState(itemCanPurchase(row));
+  const [canProduce, setCanProduce] = useState(itemCanProduce(row));
+  const [canSell, setCanSell] = useState(itemCanSell(row));
+
+  const [categoryOptions, setCategoryOptions] = useState<string[]>(() => {
+    const base = [...CATEGORIES] as string[];
+    if (row.category && !base.includes(row.category)) base.push(row.category);
+    return base;
+  });
+  const [subCategoryOptions, setSubCategoryOptions] = useState<string[]>(() => {
+    const base = [...SUB_CATEGORIES] as string[];
+    if (row.subCategory && !base.includes(row.subCategory)) base.push(row.subCategory);
+    return base;
+  });
+  const [minorCategoryExtras, setMinorCategoryExtras] = useState<string[]>([]);
+  const minorCategoryOptions = useMemo(() => {
+    const base = getMinorCategoryOptions({ category, subCategory });
+    for (const extra of [...minorCategoryExtras, row.minorCategory ?? ""]) {
+      const v = extra.trim();
+      if (v && !base.some((o) => o.toLowerCase() === v.toLowerCase())) base.push(v);
+    }
+    return base;
+  }, [category, subCategory, minorCategoryExtras, row.minorCategory]);
+  const [addingCategory, setAddingCategory] = useState(false);
+  const [newCategory, setNewCategory] = useState("");
+  const [addingSubCategory, setAddingSubCategory] = useState(false);
+  const [newSubCategory, setNewSubCategory] = useState("");
+  const [addingMinorCategory, setAddingMinorCategory] = useState(false);
+  const [newMinorCategory, setNewMinorCategory] = useState("");
+
+  // Primary UOM list — seed + any units added from the system. Include the row's
+  // own UOM in case it was a custom unit saved on another device/session.
+  const uomOptions = usePrimaryUoms();
+  const [addingUom, setAddingUom] = useState(false);
+  const [newUomLabel, setNewUomLabel] = useState("");
+  // Switch UOM and re-express the weight entry in the new unit's basis.
+  const handleUomChange = (next: string) => {
+    const oldG = weightGramsPerUnit(uom);
+    const newG = weightGramsPerUnit(next);
+    if (oldG !== newG) {
+      setWeightVal((v) => {
+        const n = parseFloat(v);
+        if (!v.trim() || Number.isNaN(n)) return v;
+        return String(roundQty((n * oldG) / newG));
+      });
+    }
+    setUom(next);
+  };
+  const commitNewUom = () => {
+    const added = addPrimaryUom(newUomLabel);
+    if (!added) { toast.error("Enter a UOM name."); return; }
+    handleUomChange(added);
+    toast.success(`UOM "${added}" added.`);
+    setNewUomLabel("");
+    setAddingUom(false);
+  };
+
+  const commitNewCategory = () => {
+    const val = newCategory.trim();
+    if (!val) { toast.error("Enter a category name."); return; }
+    if (!categoryOptions.some((c) => c.toLowerCase() === val.toLowerCase())) setCategoryOptions((p) => [...p, val]);
+    setCategory(val); setNewCategory(""); setAddingCategory(false);
+  };
+  const commitNewSubCategory = () => {
+    const val = newSubCategory.trim();
+    if (!val) { toast.error("Enter a sub category name."); return; }
+    if (!subCategoryOptions.some((s) => s.toLowerCase() === val.toLowerCase())) setSubCategoryOptions((p) => [...p, val]);
+    setSubCategory(val); setNewSubCategory(""); setAddingSubCategory(false);
+  };
+  const commitNewMinorCategory = () => {
+    const val = newMinorCategory.trim();
+    if (!val) { toast.error("Enter a minor category name."); return; }
+    if (!minorCategoryOptions.some((m) => m.toLowerCase() === val.toLowerCase())) setMinorCategoryExtras((p) => [...p, val]);
+    setMinorCategory(val); setNewMinorCategory(""); setAddingMinorCategory(false);
+  };
+
+  const submit = () => {
+    if (!code.trim()) { toast.error("Item code is required."); return; }
+    if (!name.trim()) { toast.error("Item name is required."); return; }
+    // Allocation + batch tracking live in their own override stores, keyed by
+    // master id — persist them there.
+    if (allocation === "Auto") clearAllocationOverride(row.id);
+    else setAllocationMethod(row.id, allocation);
+    persistBatchTracked(row.id, batchTracked);
+    // Persist the core item-master fields back into the list.
+    onSubmit({
+      code: code.trim(),
+      name: name.trim(),
+      itemType,
+      category,
+      subCategory,
+      minorCategory: minorCategory || undefined,
+      uom,
+      status,
+      costPrice: Number(costPrice) || 0,
+      weightG: (Number(weightVal) * weightGramsPerUnit(uom)) || 0,
+      kcal: Number(kcal) || 0,
+      shelfLifeDays: Number(shelfLife) > 0 ? Number(shelfLife) : undefined,
+      canPurchase,
+      canProduce,
+      canSell,
+    });
+  };
+
+  const lbl = "text-xs uppercase tracking-wider text-muted-foreground";
+  return (
+    <div className="space-y-5 max-h-[62vh] overflow-y-auto pr-1">
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+        <div>
+          <Label className={lbl}>Item ID</Label>
+          <Input value={row.id} disabled className="mt-1 bg-muted/40" />
+        </div>
+        <div>
+          <Label className={lbl}>Item Code <span className="text-destructive">*</span></Label>
+          <Input value={code} onChange={(e) => setCode(e.target.value)} className="mt-1" />
+        </div>
+      </div>
+
+      <div>
+        <Label className={lbl}>Item Name <span className="text-destructive">*</span></Label>
+        <Input value={name} onChange={(e) => setName(e.target.value)} className="mt-1" />
+      </div>
+
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+        <div>
+          <Label className={lbl}>Item Type</Label>
+          <select value={itemType} onChange={(e) => setItemType(e.target.value)} className={selectCls}>
+            {ITEM_TYPES.map((t) => <option key={t}>{t}</option>)}
+          </select>
+        </div>
+        <div>
+          <Label className={lbl}>Category</Label>
+          <select
+            value={category}
+            onChange={(e) => { e.target.value === ADD_NEW ? setAddingCategory(true) : setCategory(e.target.value); }}
+            className={selectCls}
+          >
+            <option value="">Select category</option>
+            {categoryOptions.map((c) => <option key={c}>{c}</option>)}
+            <option value={ADD_NEW}>+ Add new category…</option>
+          </select>
+          {addingCategory && (
+            <div className="mt-2 flex items-center gap-2">
+              <Input autoFocus value={newCategory} onChange={(e) => setNewCategory(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); commitNewCategory(); } }} placeholder="New category name" className="h-9" />
+              <Button type="button" size="sm" onClick={commitNewCategory}>Add</Button>
+              <Button type="button" size="sm" variant="outline" onClick={() => { setAddingCategory(false); setNewCategory(""); }}>Cancel</Button>
+            </div>
+          )}
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+        <div>
+          <Label className={lbl}>Sub Category</Label>
+          <select
+            value={subCategory}
+            onChange={(e) => { e.target.value === ADD_NEW ? setAddingSubCategory(true) : setSubCategory(e.target.value); }}
+            className={selectCls}
+          >
+            <option value="">Select sub category</option>
+            {subCategoryOptions.map((s) => <option key={s}>{s}</option>)}
+            <option value={ADD_NEW}>+ Add new sub category…</option>
+          </select>
+          {addingSubCategory && (
+            <div className="mt-2 flex items-center gap-2">
+              <Input autoFocus value={newSubCategory} onChange={(e) => setNewSubCategory(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); commitNewSubCategory(); } }} placeholder="New sub category name" className="h-9" />
+              <Button type="button" size="sm" onClick={commitNewSubCategory}>Add</Button>
+              <Button type="button" size="sm" variant="outline" onClick={() => { setAddingSubCategory(false); setNewSubCategory(""); }}>Cancel</Button>
+            </div>
+          )}
+        </div>
+        <div>
+          <Label className={lbl}>Minor Category</Label>
+          <select
+            value={minorCategory}
+            onChange={(e) => { e.target.value === ADD_NEW ? setAddingMinorCategory(true) : setMinorCategory(e.target.value); }}
+            className={selectCls}
+          >
+            <option value="">Select minor category</option>
+            {minorCategoryOptions.map((m) => <option key={m}>{m}</option>)}
+            <option value={ADD_NEW}>+ Add new minor category…</option>
+          </select>
+          {addingMinorCategory && (
+            <div className="mt-2 flex items-center gap-2">
+              <Input autoFocus value={newMinorCategory} onChange={(e) => setNewMinorCategory(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); commitNewMinorCategory(); } }} placeholder="New minor category name" className="h-9" />
+              <Button type="button" size="sm" onClick={commitNewMinorCategory}>Add</Button>
+              <Button type="button" size="sm" variant="outline" onClick={() => { setAddingMinorCategory(false); setNewMinorCategory(""); }}>Cancel</Button>
+            </div>
+          )}
+        </div>
+        <div>
+          <Label className={lbl}>Primary UOM</Label>
+          <select
+            value={uom}
+            onChange={(e) => { e.target.value === ADD_NEW ? setAddingUom(true) : handleUomChange(e.target.value); }}
+            className={selectCls}
+          >
+            {uomOptions.map((u) => <option key={u}>{u}</option>)}
+            {uom && !uomOptions.some((u) => u.toLowerCase() === uom.toLowerCase()) && (
+              <option key={uom}>{uom}</option>
+            )}
+            <option value={ADD_NEW}>+ Add new UOM…</option>
+          </select>
+          {addingUom && (
+            <div className="mt-2 flex items-center gap-2">
+              <Input autoFocus value={newUomLabel} onChange={(e) => setNewUomLabel(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); commitNewUom(); } }} placeholder="New UOM name (e.g. Can, Roll)" className="h-9" />
+              <Button type="button" size="sm" onClick={commitNewUom}>Add</Button>
+              <Button type="button" size="sm" variant="outline" onClick={() => { setAddingUom(false); setNewUomLabel(""); }}>Cancel</Button>
+            </div>
+          )}
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+        <div>
+          <Label className={lbl}>Cost Price (৳)</Label>
+          <Input type="number" min={0} value={costPrice} onChange={(e) => setCostPrice(e.target.value)} className="mt-1" />
+        </div>
+        <div>
+          <Label className={lbl}>Weight ({weightUnitLabel(uom)})</Label>
+          <Input type="number" min={0} step="any" value={weightVal} onChange={(e) => setWeightVal(e.target.value)} placeholder="0" className="mt-1" />
+          {weightUnitLabel(uom) !== "g" && Number(weightVal) > 0 && (
+            <div className="mt-1 text-[11px] text-muted-foreground">= {roundQty(Number(weightVal) * weightGramsPerUnit(uom))} g stored</div>
+          )}
+        </div>
+        <div>
+          <Label className={lbl}>Kcal</Label>
+          <Input type="number" min={0} value={kcal} onChange={(e) => setKcal(e.target.value)} placeholder="0" className="mt-1" />
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+        <div>
+          <Label className={lbl}>Allocation Method</Label>
+          <select value={allocation} onChange={(e) => setAllocation(e.target.value as "Auto" | AllocationMethod)} className={selectCls}>
+            <option value="Auto">Auto</option>
+            <option value="FEFO">FEFO</option>
+            <option value="FIFO">FIFO</option>
+          </select>
+        </div>
+        <div>
+          <Label className={lbl}>Shelf Life (days)</Label>
+          <Input type="number" min={0} value={shelfLife} onChange={(e) => setShelfLife(e.target.value)} placeholder="Category default" className="mt-1" />
+          <div className="mt-1 text-[11px] text-muted-foreground">Drives projected batch expiry (receipt + shelf life). Leave blank for the category default.</div>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-center">
+        <div>
+          <Label className={lbl}>Status</Label>
+          <select value={status} onChange={(e) => setStatus(e.target.value)} className={selectCls}>
+            <option value="Active">Active</option>
+            <option value="Inactive">Inactive</option>
+          </select>
+        </div>
+        <div className="flex items-center gap-3 pt-5">
+          <Switch checked={batchTracked} onCheckedChange={setBatchTracked} />
+          <span className="text-sm font-medium">{batchTracked ? "Batch-tracked" : "Single item"}</span>
+        </div>
+      </div>
+
+      <div className="pt-4 border-t border-border">
+        <CapabilityChecks
+          canPurchase={canPurchase}
+          canProduce={canProduce}
+          canSell={canSell}
+          onPurchase={setCanPurchase}
+          onProduce={setCanProduce}
+          onSell={setCanSell}
+        />
+      </div>
+
+      <div className="flex justify-end gap-2 pt-2 border-t border-border">
+        <Button variant="outline" onClick={onClose}>Cancel</Button>
+        <Button onClick={submit}>Save Changes</Button>
+      </div>
+    </div>
   );
 }
 
 function ItemCreate({ nextId, onSave }: { nextId: string; onSave: (row: ItemRow) => void }) {
   const navigate = useNavigate();
-  const [code, setCode] = useState("");
+  // Code is seeded with the default item type's prefix; it auto-swaps when the
+  // type changes (see handleItemTypeChange).
+  const [code, setCode] = useState(() => `${codePrefixForType(ITEM_TYPES[0])}-`);
   const [name, setName] = useState("");
   const [itemType, setItemType] = useState<string>(ITEM_TYPES[0]);
   const [category, setCategory] = useState("");
   const [subCategory, setSubCategory] = useState("");
+  const [minorCategory, setMinorCategory] = useState("");
   const [uom, setUom] = useState<string>(UOMS[0]);
+
+  // Item Type is editable: users can add a new one inline via "+ Add new…",
+  // same dynamic pattern as Category / Sub Category below.
+  const [itemTypeOptions, setItemTypeOptions] = useState<string[]>([...ITEM_TYPES]);
+  const [addingItemType, setAddingItemType] = useState(false);
+  const [newItemType, setNewItemType] = useState("");
+
+  const isAsset = itemType === "Asset";
+
+  // Category / Sub Category are editable: users can add a new one inline via the
+  // "+ Add new…" option. Options seed from the master list and grow per session.
+  const [categoryOptions, setCategoryOptions] = useState<string[]>([...CATEGORIES]);
+  const [subCategoryOptions, setSubCategoryOptions] = useState<string[]>([...SUB_CATEGORIES]);
+  // Minor Category has no fixed master — its options are the presets plus what
+  // other profiles already use, narrowed to the classification being entered.
+  const [minorCategoryExtras, setMinorCategoryExtras] = useState<string[]>([]);
+  const minorCategoryOptions = useMemo(() => {
+    const base = getMinorCategoryOptions({ category, subCategory });
+    for (const extra of minorCategoryExtras) {
+      if (!base.some((o) => o.toLowerCase() === extra.toLowerCase())) base.push(extra);
+    }
+    return base;
+  }, [category, subCategory, minorCategoryExtras]);
+
+  // Primary / Alt UOM lists — seed + any units the user added from the system.
+  // Persisted app-wide via the custom-uoms store so new units survive and appear
+  // in every UOM dropdown (Create, Edit, Alt UOM DDL).
+  const uomOptions = usePrimaryUoms();
+  const altUomOptions = useAltUoms();
+  const [addingUom, setAddingUom] = useState(false);
+  const [newUomLabel, setNewUomLabel] = useState("");
+  const [addingAltUomOption, setAddingAltUomOption] = useState(false);
+  const [newAltUomOption, setNewAltUomOption] = useState("");
+
+  // Switch the Primary UOM and re-express the weight entry in the new unit's
+  // basis so "0.5 Kg" becomes "500 g" (and back) rather than silently changing
+  // the stored grams.
+  const handleUomChange = (next: string) => {
+    const oldG = weightGramsPerUnit(uom);
+    const newG = weightGramsPerUnit(next);
+    if (oldG !== newG) {
+      setWeightVal((v) => {
+        const n = parseFloat(v);
+        if (!v.trim() || Number.isNaN(n)) return v;
+        return String(roundQty((n * oldG) / newG));
+      });
+    }
+    setUom(next);
+  };
+
+  const commitNewUom = () => {
+    const added = addPrimaryUom(newUomLabel);
+    if (!added) { toast.error("Enter a UOM name."); return; }
+    handleUomChange(added);
+    toast.success(`UOM "${added}" added.`);
+    setNewUomLabel("");
+    setAddingUom(false);
+  };
+  const commitNewAltUomOption = () => {
+    const added = addAltUom(newAltUomOption);
+    if (!added) { toast.error("Enter an alt UOM name."); return; }
+    if (added.toLowerCase() === uom.toLowerCase()) {
+      toast.error("Alt UOM cannot match the Primary UOM."); return;
+    }
+    setAltDraftUom(added);
+    toast.success(`Alt UOM "${added}" added.`);
+    setNewAltUomOption("");
+    setAddingAltUomOption(false);
+  };
+
+  // "Asset" item type uses its own Category → Sub Category presets (Catering /
+  // Electronic Devices). "+ Add new" extends this map so new categories and
+  // sub-categories stay dynamic, same as the general item flow above.
+  const [assetCategoryMap, setAssetCategoryMap] = useState<Record<string, string[]>>(() => {
+    const map: Record<string, string[]> = {};
+    ASSET_CATEGORIES.forEach((c) => { map[c] = [...(ASSET_SUB_CATEGORIES[c] ?? [])]; });
+    return map;
+  });
+
+  const [addingCategory, setAddingCategory] = useState(false);
+  const [newCategory, setNewCategory] = useState("");
+  const [addingSubCategory, setAddingSubCategory] = useState(false);
+  const [newSubCategory, setNewSubCategory] = useState("");
+  const [addingMinorCategory, setAddingMinorCategory] = useState(false);
+  const [newMinorCategory, setNewMinorCategory] = useState("");
+
+  const activeCategoryOptions = isAsset ? Object.keys(assetCategoryMap) : categoryOptions;
+  const activeSubCategoryOptions = isAsset ? (assetCategoryMap[category] ?? []) : subCategoryOptions;
+
+  const handleItemTypeChange = (next: string) => {
+    if (next === ADD_NEW) { setAddingItemType(true); return; }
+    const oldPrefix = codePrefixForType(itemType);
+    const newPrefix = codePrefixForType(next);
+    setItemType(next);
+    // Auto-populate the code's type prefix. Swap it only when the field is empty
+    // or still carries the previous type's auto prefix — never clobber a code the
+    // user has fully typed.
+    setCode((c) => {
+      const t = c.trim();
+      if (!t || t === oldPrefix || t === `${oldPrefix}-`) return `${newPrefix}-`;
+      if (t.startsWith(`${oldPrefix}-`)) return `${newPrefix}-${t.slice(oldPrefix.length + 1)}`;
+      return c;
+    });
+    // Asset uses a different Category/Sub Category preset — reset the selection on switch.
+    if ((next === "Asset") !== isAsset) {
+      setCategory("");
+      setSubCategory("");
+      setMinorCategory("");
+    }
+  };
+
+  const commitNewItemType = () => {
+    const val = newItemType.trim();
+    if (!val) { toast.error("Enter an item type name."); return; }
+    if (!itemTypeOptions.some((t) => t.toLowerCase() === val.toLowerCase())) {
+      setItemTypeOptions((prev) => [...prev, val]);
+      toast.success(`Item type "${val}" added.`);
+    }
+    handleItemTypeChange(val);
+    setNewItemType("");
+    setAddingItemType(false);
+  };
+
+  const handleCategoryChange = (next: string) => {
+    if (next === ADD_NEW) { setAddingCategory(true); return; }
+    setCategory(next);
+    if (isAsset && !(assetCategoryMap[next] ?? []).includes(subCategory)) setSubCategory("");
+  };
+
+  const commitNewCategory = () => {
+    const val = newCategory.trim();
+    if (!val) { toast.error("Enter a category name."); return; }
+    if (isAsset) {
+      setAssetCategoryMap((prev) => (prev[val] ? prev : { ...prev, [val]: [] }));
+      setSubCategory("");
+    } else if (!categoryOptions.some((c) => c.toLowerCase() === val.toLowerCase())) {
+      setCategoryOptions((prev) => [...prev, val]);
+      toast.success(`Category "${val}" added.`);
+    }
+    setCategory(val);
+    setNewCategory("");
+    setAddingCategory(false);
+  };
+  const commitNewSubCategory = () => {
+    const val = newSubCategory.trim();
+    if (!val) { toast.error("Enter a sub category name."); return; }
+    if (isAsset) {
+      if (!category) { toast.error("Select a category first."); return; }
+      setAssetCategoryMap((prev) => {
+        const existing = prev[category] ?? [];
+        if (existing.some((s) => s.toLowerCase() === val.toLowerCase())) return prev;
+        return { ...prev, [category]: [...existing, val] };
+      });
+    } else if (!subCategoryOptions.some((s) => s.toLowerCase() === val.toLowerCase())) {
+      setSubCategoryOptions((prev) => [...prev, val]);
+      toast.success(`Sub category "${val}" added.`);
+    }
+    setSubCategory(val);
+    setNewSubCategory("");
+    setAddingSubCategory(false);
+  };
+  const commitNewMinorCategory = () => {
+    const val = newMinorCategory.trim();
+    if (!val) { toast.error("Enter a minor category name."); return; }
+    if (!minorCategoryOptions.some((m) => m.toLowerCase() === val.toLowerCase())) {
+      setMinorCategoryExtras((prev) => [...prev, val]);
+      toast.success(`Minor category "${val}" added.`);
+    }
+    setMinorCategory(val);
+    setNewMinorCategory("");
+    setAddingMinorCategory(false);
+  };
 
   const requiresBom = BOM_REQUIRED_ITEM_TYPES.includes(itemType as ItemRow["itemType"]);
   const existingBomForCode = useMemo(
@@ -646,29 +1483,108 @@ function ItemCreate({ nextId, onSave }: { nextId: string; onSave: (row: ItemRow)
     [code],
   );
 
+  // Serving info — flows to Menu Planning meal items. weightVal is entered in the
+  // Primary UOM's basis (Kg / g) and converted to grams (weightG) on save.
+  const [weightVal, setWeightVal] = useState("");
+  const [kcal, setKcal] = useState("");
+
   // Stock & storage
+  const [shelfLife, setShelfLife] = useState("");
   const [reorderLevel, setReorderLevel] = useState("0");
   const [thresholdPct, setThresholdPct] = useState("20");
-  const [expiryDate, setExpiryDate] = useState("");
-  const [officeId, setOfficeId] = useState("");
-  const [warehouseId, setWarehouseId] = useState("");
-  const [binLocation, setBinLocation] = useState("");
+  // Office / Warehouse — multi-select. An item may be stocked in several offices
+  // and several warehouses (which can span offices). The first of each list is
+  // mirrored to the legacy single `officeId`/`warehouseId` on save so every
+  // single-location reader keeps working.
+  const [officeIds, setOfficeIds] = useState<string[]>([]);
+  const [warehouseIds, setWarehouseIds] = useState<string[]>([]);
+  const [customOffices, setCustomOffices] = useState<Office[]>([]);
+  const [customWarehouses, setCustomWarehouses] = useState<Warehouse[]>([]);
 
-  const warehouseOptions = useMemo(
-    () => (officeId ? activeWarehousesByOffice(officeId) : []),
-    [officeId],
+  const officeOptions = useMemo(
+    () => [...activeOffices, ...customOffices],
+    [customOffices],
   );
 
-  const handleOfficeChange = (next: string) => {
-    setOfficeId(next);
-    // Drop the warehouse selection if it no longer belongs to the new office.
-    if (warehouseId && !ALL_WAREHOUSES.some((w) => w.id === warehouseId && w.officeId === next)) {
-      setWarehouseId("");
+  // Warehouses across every selected office (deduped), so multi-office items can
+  // pick warehouses from any of their offices.
+  const warehouseOptions = useMemo(() => {
+    if (officeIds.length === 0) return [];
+    const pool = [
+      ...officeIds.flatMap((oid) => activeWarehousesByOffice(oid)),
+      ...customWarehouses.filter((w) => officeIds.includes(w.officeId)),
+    ];
+    return Array.from(new Map(pool.map((w) => [w.id, w])).values());
+  }, [officeIds, customWarehouses]);
+
+  const toggleOffice = (id: string) => {
+    const next = officeIds.includes(id) ? officeIds.filter((x) => x !== id) : [...officeIds, id];
+    setOfficeIds(next);
+    // Drop any selected warehouse whose office is no longer selected.
+    setWarehouseIds((whs) => whs.filter((wid) => {
+      const w = [...ALL_WAREHOUSES, ...customWarehouses].find((x) => x.id === wid);
+      return !!w && next.includes(w.officeId);
+    }));
+  };
+
+  const toggleWarehouse = (id: string) => {
+    setWarehouseIds((prev) => prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]);
+  };
+
+  const addNewOffice = (val: string) => {
+    const existing = officeOptions.find((o) => o.name.toLowerCase() === val.toLowerCase());
+    if (existing) {
+      if (!officeIds.includes(existing.id)) setOfficeIds((p) => [...p, existing.id]);
+      return;
     }
+    const office: Office = {
+      id: `OFF-CUSTOM-${Date.now()}`,
+      code: val.toUpperCase().replace(/[^A-Z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 12) || "OTHER",
+      name: val, companyId: "", address: "—", city: "—", manager: "—", phone: "—", status: "Active",
+    };
+    setCustomOffices((prev) => [...prev, office]);
+    customOfficesRegistry.push(office);
+    setOfficeIds((p) => [...p, office.id]);
+    toast.success(`Office "${val}" added.`);
+  };
+
+  const addNewWarehouse = (val: string) => {
+    if (officeIds.length === 0) { toast.error("Select an office first."); return; }
+    const existing = warehouseOptions.find((w) => w.name.toLowerCase() === val.toLowerCase());
+    if (existing) {
+      if (!warehouseIds.includes(existing.id)) setWarehouseIds((p) => [...p, existing.id]);
+      return;
+    }
+    // New warehouses attach to the first selected office.
+    const officeId = officeIds[0];
+    const warehouse: Warehouse = {
+      id: `WH-CUSTOM-${Date.now()}`,
+      code: val.toUpperCase().replace(/[^A-Z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 12) || "OTHER",
+      name: val, officeId, type: "Warehouse", address: "—", city: "—", manager: "—", phone: "—", status: "Active",
+    };
+    setCustomWarehouses((prev) => [...prev, warehouse]);
+    customWarehousesRegistry.push(warehouse);
+    setWarehouseIds((p) => [...p, warehouse.id]);
+    toast.success(`Warehouse "${val}" added.`);
   };
   // Allocation method: "Auto" lets the smart default kick in based on item type/category.
   const [allocationChoice, setAllocationChoice] = useState<"Auto" | AllocationMethod>("Auto");
   const [batchTrackedChoice, setBatchTrackedChoice] = useState<boolean>(true);
+
+  // Capability flags — default from the item type (purchasable unless Asset;
+  // producible for Finished/Semi-Finished Goods). We keep tracking the type-based
+  // default until the user manually ticks a box (`capsTouched`), after which their
+  // explicit choice sticks even if the item type changes.
+  const [canPurchase, setCanPurchase] = useState(true);
+  const [canProduce, setCanProduce] = useState(false);
+  const [canSell, setCanSell] = useState(true);
+  const [capsTouched, setCapsTouched] = useState(false);
+  useEffect(() => {
+    if (capsTouched) return;
+    setCanPurchase(itemType !== "Asset");
+    setCanProduce(PRODUCIBLE_ITEM_TYPES.includes(itemType as ItemRow["itemType"]));
+    setCanSell(itemType !== "Asset");
+  }, [itemType, capsTouched]);
 
   // ALT UOMs — repeatable rows. Each row has its own draft state until added.
   const [altUoms, setAltUoms] = useState<AltUom[]>([]);
@@ -725,21 +1641,28 @@ function ItemCreate({ nextId, onSave }: { nextId: string; onSave: (row: ItemRow)
       name: name.trim(),
       itemType: itemTypeTyped,
       category, subCategory, uom,
+      minorCategory: minorCategory || undefined,
       status: fgWithoutBom ? "Inactive" : "Active",
+      weightG: (Number(weightVal) * weightGramsPerUnit(uom)) || undefined,
+      kcal: Number(kcal) || undefined,
+      shelfLifeDays: Number(shelfLife) > 0 ? Number(shelfLife) : undefined,
       reorderLevel: reorder,
       thresholdPct: threshold,
-      expiryDate: expiryDate || undefined,
-      officeId: officeId || undefined,
-      warehouseId: warehouseId || undefined,
-      binLocation: binLocation.trim() || undefined,
+      officeId: officeIds[0] || undefined,
+      warehouseId: warehouseIds[0] || undefined,
+      officeIds: officeIds.length > 0 ? officeIds : undefined,
+      warehouseIds: warehouseIds.length > 0 ? warehouseIds : undefined,
       allocationMethod: allocationChoice === "Auto" ? undefined : allocationChoice,
       batchTracked: batchTrackedChoice,
       altUoms: altUoms.length > 0 ? altUoms : undefined,
+      canPurchase,
+      canProduce,
+      canSell,
     });
 
     if (fgWithoutBom) {
       toast.warning(`"${name.trim()}" saved as Inactive — every Finished Good needs a BOM.`, {
-        action: { label: "Create BOM", onClick: () => navigate({ to: "/bom" }) },
+        action: { label: "Create BOM", onClick: () => navigate("/bom") },
         duration: 8000,
       });
     } else {
@@ -762,6 +1685,9 @@ function ItemCreate({ nextId, onSave }: { nextId: string; onSave: (row: ItemRow)
           <div>
             <Label className="text-xs uppercase tracking-wider text-muted-foreground">Item Code <span className="text-destructive">*</span></Label>
             <Input value={code} onChange={(e) => setCode(e.target.value)} className="mt-1" placeholder="e.g. RM-RICE-BSMT" />
+            <div className="mt-1 text-[11px] text-muted-foreground">
+              Prefix <span className="font-mono font-semibold text-foreground">{codePrefixForType(itemType)}-</span> is set automatically from the Item Type — complete the rest.
+            </div>
           </div>
           <div className="md:col-span-2">
             <Label className="text-xs uppercase tracking-wider text-muted-foreground">Item Name <span className="text-destructive">*</span></Label>
@@ -769,9 +1695,24 @@ function ItemCreate({ nextId, onSave }: { nextId: string; onSave: (row: ItemRow)
           </div>
           <div>
             <Label className="text-xs uppercase tracking-wider text-muted-foreground">Item Type</Label>
-            <select value={itemType} onChange={(e) => setItemType(e.target.value)} className={selectCls}>
-              {ITEM_TYPES.map((t) => <option key={t}>{t}</option>)}
+            <select value={itemType} onChange={(e) => handleItemTypeChange(e.target.value)} className={selectCls}>
+              {itemTypeOptions.map((t) => <option key={t}>{t}</option>)}
+              <option value={ADD_NEW}>+ Add new item type…</option>
             </select>
+            {addingItemType && (
+              <div className="mt-2 flex items-center gap-2">
+                <Input
+                  autoFocus
+                  value={newItemType}
+                  onChange={(e) => setNewItemType(e.target.value)}
+                  onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); commitNewItemType(); } }}
+                  placeholder="New item type name"
+                  className="h-9"
+                />
+                <Button type="button" size="sm" onClick={commitNewItemType}>Add</Button>
+                <Button type="button" size="sm" variant="outline" onClick={() => { setAddingItemType(false); setNewItemType(""); }}>Cancel</Button>
+              </div>
+            )}
             {requiresBom && (
               <div
                 className={cn(
@@ -803,26 +1744,140 @@ function ItemCreate({ nextId, onSave }: { nextId: string; onSave: (row: ItemRow)
           </div>
           <div>
             <Label className="text-xs uppercase tracking-wider text-muted-foreground">Category</Label>
-            <select value={category} onChange={(e) => setCategory(e.target.value)} className={selectCls}>
+            <select
+              value={category}
+              onChange={(e) => handleCategoryChange(e.target.value)}
+              className={selectCls}
+            >
               <option value="">Select category</option>
-              {CATEGORIES.map((c) => <option key={c}>{c}</option>)}
+              {activeCategoryOptions.map((c) => <option key={c}>{c}</option>)}
+              <option value={ADD_NEW}>+ Add new category…</option>
             </select>
+            {addingCategory && (
+              <div className="mt-2 flex items-center gap-2">
+                <Input
+                  autoFocus
+                  value={newCategory}
+                  onChange={(e) => setNewCategory(e.target.value)}
+                  onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); commitNewCategory(); } }}
+                  placeholder="New category name"
+                  className="h-9"
+                />
+                <Button type="button" size="sm" onClick={commitNewCategory}>Add</Button>
+                <Button type="button" size="sm" variant="outline" onClick={() => { setAddingCategory(false); setNewCategory(""); }}>Cancel</Button>
+              </div>
+            )}
           </div>
           <div>
             <Label className="text-xs uppercase tracking-wider text-muted-foreground">Sub Category</Label>
-            <select value={subCategory} onChange={(e) => setSubCategory(e.target.value)} className={selectCls}>
-              <option value="">Select sub category</option>
-              {SUB_CATEGORIES.map((s) => <option key={s}>{s}</option>)}
+            <select
+              value={subCategory}
+              onChange={(e) => { e.target.value === ADD_NEW ? setAddingSubCategory(true) : setSubCategory(e.target.value); }}
+              disabled={isAsset && !category}
+              className={selectCls}
+            >
+              <option value="">{isAsset && !category ? "Select category first" : "Select sub category"}</option>
+              {activeSubCategoryOptions.map((s) => <option key={s}>{s}</option>)}
+              <option value={ADD_NEW}>+ Add new sub category…</option>
             </select>
+            {addingSubCategory && (
+              <div className="mt-2 flex items-center gap-2">
+                <Input
+                  autoFocus
+                  value={newSubCategory}
+                  onChange={(e) => setNewSubCategory(e.target.value)}
+                  onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); commitNewSubCategory(); } }}
+                  placeholder="New sub category name"
+                  className="h-9"
+                />
+                <Button type="button" size="sm" onClick={commitNewSubCategory}>Add</Button>
+                <Button type="button" size="sm" variant="outline" onClick={() => { setAddingSubCategory(false); setNewSubCategory(""); }}>Cancel</Button>
+              </div>
+            )}
+          </div>
+          <div>
+            <Label className="text-xs uppercase tracking-wider text-muted-foreground">Minor Category</Label>
+            <select
+              value={minorCategory}
+              onChange={(e) => { e.target.value === ADD_NEW ? setAddingMinorCategory(true) : setMinorCategory(e.target.value); }}
+              className={selectCls}
+            >
+              <option value="">Select minor category</option>
+              {minorCategoryOptions.map((m) => <option key={m}>{m}</option>)}
+              <option value={ADD_NEW}>+ Add new minor category…</option>
+            </select>
+            <div className="mt-1 text-[11px] text-muted-foreground">
+              Optional third level below Sub Category — the form the item is stocked in.
+            </div>
+            {addingMinorCategory && (
+              <div className="mt-2 flex items-center gap-2">
+                <Input
+                  autoFocus
+                  value={newMinorCategory}
+                  onChange={(e) => setNewMinorCategory(e.target.value)}
+                  onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); commitNewMinorCategory(); } }}
+                  placeholder="New minor category name"
+                  className="h-9"
+                />
+                <Button type="button" size="sm" onClick={commitNewMinorCategory}>Add</Button>
+                <Button type="button" size="sm" variant="outline" onClick={() => { setAddingMinorCategory(false); setNewMinorCategory(""); }}>Cancel</Button>
+              </div>
+            )}
           </div>
           <div>
             <Label className="text-xs uppercase tracking-wider text-muted-foreground">Primary UOM</Label>
-            <select value={uom} onChange={(e) => setUom(e.target.value)} className={selectCls}>
-              {UOMS.map((u) => <option key={u}>{u}</option>)}
+            <select
+              value={uom}
+              onChange={(e) => { e.target.value === ADD_NEW ? setAddingUom(true) : handleUomChange(e.target.value); }}
+              className={selectCls}
+            >
+              {uomOptions.map((u) => <option key={u}>{u}</option>)}
+              <option value={ADD_NEW}>+ Add new UOM…</option>
             </select>
+            {addingUom && (
+              <div className="mt-2 flex items-center gap-2">
+                <Input
+                  autoFocus
+                  value={newUomLabel}
+                  onChange={(e) => setNewUomLabel(e.target.value)}
+                  onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); commitNewUom(); } }}
+                  placeholder="New UOM name (e.g. Can, Roll)"
+                  className="h-9"
+                />
+                <Button type="button" size="sm" onClick={commitNewUom}>Add</Button>
+                <Button type="button" size="sm" variant="outline" onClick={() => { setAddingUom(false); setNewUomLabel(""); }}>Cancel</Button>
+              </div>
+            )}
             <div className="mt-1 text-[11px] text-muted-foreground">
               Stock is always kept in this unit. Add ALT UOMs below for transactions in other units.
             </div>
+          </div>
+          <div>
+            <Label className="text-xs uppercase tracking-wider text-muted-foreground">Weight ({weightUnitLabel(uom)})</Label>
+            <Input type="number" min={0} step="any" value={weightVal} onChange={(e) => setWeightVal(e.target.value)} placeholder="0" className="mt-1" />
+            <div className="mt-1 text-[11px] text-muted-foreground">
+              Default serving weight used in Menu Planning.
+              {weightUnitLabel(uom) !== "g" && Number(weightVal) > 0 && (
+                <> = {roundQty(Number(weightVal) * weightGramsPerUnit(uom))} g</>
+              )}
+            </div>
+          </div>
+          <div>
+            <Label className="text-xs uppercase tracking-wider text-muted-foreground">Kcal</Label>
+            <Input type="number" min={0} value={kcal} onChange={(e) => setKcal(e.target.value)} placeholder="0" className="mt-1" />
+            <div className="mt-1 text-[11px] text-muted-foreground">Default energy per serving used in Menu Planning.</div>
+          </div>
+
+          {/* ── Item capabilities ──────────────────────────────────────── */}
+          <div className="md:col-span-2 mt-2 pt-4 border-t border-border">
+            <CapabilityChecks
+              canPurchase={canPurchase}
+              canProduce={canProduce}
+              canSell={canSell}
+              onPurchase={(v) => { setCapsTouched(true); setCanPurchase(v); }}
+              onProduce={(v) => { setCapsTouched(true); setCanProduce(v); }}
+              onSell={(v) => { setCapsTouched(true); setCanSell(v); }}
+            />
           </div>
 
           {/* ── ALT UOMs ───────────────────────────────────────────────── */}
@@ -883,18 +1938,33 @@ function ItemCreate({ nextId, onSave }: { nextId: string; onSave: (row: ItemRow)
                 <Label className="text-[10px] uppercase tracking-wider text-muted-foreground">Alt UOM Label</Label>
                 <select
                   value={altDraftUom}
-                  onChange={(e) => setAltDraftUom(e.target.value)}
+                  onChange={(e) => { e.target.value === ADD_NEW ? setAddingAltUomOption(true) : setAltDraftUom(e.target.value); }}
                   className={selectCls}
                 >
                   <option value="">Select alt UOM…</option>
-                  {ALT_UOM_OPTIONS.filter(
+                  {altUomOptions.filter(
                     (opt) =>
                       opt.toLowerCase() !== uom.toLowerCase() &&
                       !altUoms.some((a) => a.uom.toLowerCase() === opt.toLowerCase()),
                   ).map((opt) => (
                     <option key={opt} value={opt}>{opt}</option>
                   ))}
+                  <option value={ADD_NEW}>+ Add new alt UOM…</option>
                 </select>
+                {addingAltUomOption && (
+                  <div className="mt-2 flex items-center gap-2">
+                    <Input
+                      autoFocus
+                      value={newAltUomOption}
+                      onChange={(e) => setNewAltUomOption(e.target.value)}
+                      onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); commitNewAltUomOption(); } }}
+                      placeholder="New alt UOM (e.g. Jar, Roll)"
+                      className="h-9"
+                    />
+                    <Button type="button" size="sm" onClick={commitNewAltUomOption}>Add</Button>
+                    <Button type="button" size="sm" variant="outline" onClick={() => { setAddingAltUomOption(false); setNewAltUomOption(""); }}>Cancel</Button>
+                  </div>
+                )}
               </div>
               <div>
                 <Label className="text-[10px] uppercase tracking-wider text-muted-foreground">
@@ -923,12 +1993,18 @@ function ItemCreate({ nextId, onSave }: { nextId: string; onSave: (row: ItemRow)
           </div>
 
           <div>
-            <Label className="text-xs uppercase tracking-wider text-muted-foreground">Reorder Level</Label>
-            <Input type="number" min={0} value={reorderLevel} onChange={(e) => setReorderLevel(e.target.value)} className="mt-1 tabular-nums" />
+            <Label className="text-xs uppercase tracking-wider text-muted-foreground">Shelf Life (days)</Label>
+            <Input type="number" min={0} value={shelfLife} onChange={(e) => setShelfLife(e.target.value)} placeholder="Category default" className="mt-1 tabular-nums" />
+            <div className="mt-1 text-[11px] text-muted-foreground">Drives projected batch expiry (receipt + shelf life). Leave blank for the category default.</div>
           </div>
+
           <div>
-            <Label className="text-xs uppercase tracking-wider text-muted-foreground">Expiry Date</Label>
-            <Input type="date" value={expiryDate} onChange={(e) => setExpiryDate(e.target.value)} className="mt-1 tabular-nums" />
+            <Label className="text-xs uppercase tracking-wider text-muted-foreground">Reorder Level ({uom})</Label>
+            <div className="relative mt-1">
+              <Input type="number" min={0} value={reorderLevel} onChange={(e) => setReorderLevel(e.target.value)} className="tabular-nums pr-16" />
+              <span className="pointer-events-none absolute inset-y-0 right-3 flex items-center text-xs font-medium text-muted-foreground">{uom}</span>
+            </div>
+            <div className="mt-1 text-[11px] text-muted-foreground">Trigger point in the item's stock unit ({uom}).</div>
           </div>
 
           <div className="md:col-span-2">
@@ -943,89 +2019,43 @@ function ItemCreate({ nextId, onSave }: { nextId: string; onSave: (row: ItemRow)
               </div>
             </div>
           </div>
-          <div>
-            <Label className="text-xs uppercase tracking-wider text-muted-foreground">Office</Label>
-            <select
-              value={officeId}
-              onChange={(e) => handleOfficeChange(e.target.value)}
-              className={selectCls}
-            >
-              <option value="">Select office…</option>
-              {activeOffices.map((o) => (
-                <option key={o.id} value={o.id}>
-                  {o.code} — {o.name}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div>
-            <Label className="text-xs uppercase tracking-wider text-muted-foreground">Warehouse</Label>
-            <select
-              value={warehouseId}
-              onChange={(e) => setWarehouseId(e.target.value)}
-              disabled={!officeId}
-              className={selectCls}
-            >
-              <option value="">
-                {officeId ? "Select warehouse…" : "Select office first"}
-              </option>
-              {warehouseOptions.map((w) => (
-                <option key={w.id} value={w.id}>
-                  {w.code} — {w.name}
-                </option>
-              ))}
-            </select>
-          </div>
+          <LocationMultiSelect
+            label="Office"
+            entity="office"
+            placeholder="Select offices…"
+            options={officeOptions}
+            selectedIds={officeIds}
+            onToggle={toggleOffice}
+            onAddNew={addNewOffice}
+          />
+          <LocationMultiSelect
+            label="Warehouse"
+            entity="warehouse"
+            placeholder="Select warehouses…"
+            emptyPlaceholder="Select an office first"
+            options={warehouseOptions}
+            selectedIds={warehouseIds}
+            onToggle={toggleWarehouse}
+            onAddNew={addNewWarehouse}
+            disabled={officeIds.length === 0}
+          />
           <div className="md:col-span-2 -mt-1 text-[11px] text-muted-foreground">
-            Default office + warehouse for this item. Used to group stock and prefill location pickers.
-          </div>
-
-          <div className="md:col-span-2">
-            <Label className="text-xs uppercase tracking-wider text-muted-foreground">Bin Location</Label>
-            <Input
-              value={binLocation}
-              onChange={(e) => setBinLocation(e.target.value)}
-              className="mt-1 font-mono"
-              placeholder="e.g. A1-R3-S2  (aisle-rack-shelf)"
-            />
-            <div className="mt-1 text-[11px] text-muted-foreground">
-              Bin/rack/shelf within the selected warehouse. Used as the picking location across Inventory, Airline Consumables, and FEFO/FIFO lookups.
-            </div>
+            Offices + warehouses this item may be stocked in — pick as many as apply. Used to group stock and prefill location pickers.
           </div>
 
           <div className="md:col-span-2">
             <Label className="text-xs uppercase tracking-wider text-muted-foreground">Stock Tracking</Label>
-            <div
-              className="mt-1 inline-flex items-center rounded-md border border-input bg-background p-0.5 shadow-sm"
-              role="group"
-              aria-label="Stock tracking mode"
-            >
-              {([
-                { label: "Batch-Tracked",  value: true  },
-                { label: "Single Item",    value: false },
-              ] as const).map((opt) => {
-                const active = batchTrackedChoice === opt.value;
-                return (
-                  <button
-                    key={String(opt.value)}
-                    type="button"
-                    onClick={() => setBatchTrackedChoice(opt.value)}
-                    className={cn(
-                      "px-3 py-1 text-xs font-semibold rounded-sm transition-colors",
-                      active
-                        ? "bg-primary/10 text-primary"
-                        : "text-muted-foreground hover:text-foreground",
-                    )}
-                  >
-                    {opt.label}
-                  </button>
-                );
-              })}
-            </div>
-            <div className="mt-1 text-[11px] text-muted-foreground leading-relaxed">
-              <span className="font-semibold text-foreground">Batch-Tracked</span> means each receipt creates a discrete batch lot with its own expiry and cost. FIFO/FEFO controls which lot is drained first.
-              <br />
-              <span className="font-semibold text-foreground">Single Item</span> means stock is one pooled bucket — no batch numbers, no expiry, no FIFO/FEFO. Use for shelf-stable hardware (tape, caps, labels, etc.).
+            <div className="mt-2 grid grid-cols-1 sm:grid-cols-2 gap-3" role="radiogroup" aria-label="Stock tracking mode">
+              {STOCK_TRACKING_OPTIONS.map((opt) => (
+                <OptionCard
+                  key={String(opt.value)}
+                  icon={opt.icon}
+                  title={opt.title}
+                  desc={opt.desc}
+                  active={batchTrackedChoice === opt.value}
+                  onSelect={() => setBatchTrackedChoice(opt.value)}
+                />
+              ))}
             </div>
           </div>
 
@@ -1040,35 +2070,22 @@ function ItemCreate({ nextId, onSave }: { nextId: string; onSave: (row: ItemRow)
             </Label>
             <div
               className={cn(
-                "mt-1 inline-flex items-center rounded-md border border-input bg-background p-0.5 shadow-sm",
+                "mt-2 grid grid-cols-1 sm:grid-cols-3 gap-3",
                 !batchTrackedChoice && "opacity-50 pointer-events-none",
               )}
-              role="group"
+              role="radiogroup"
               aria-label="Allocation method"
             >
-              {(["Auto", "FEFO", "FIFO"] as const).map((m) => {
-                const active = allocationChoice === m;
-                return (
-                  <button
-                    key={m}
-                    type="button"
-                    onClick={() => setAllocationChoice(m)}
-                    className={cn(
-                      "px-3 py-1 text-xs font-semibold rounded-sm transition-colors",
-                      active
-                        ? "bg-primary/10 text-primary"
-                        : "text-muted-foreground hover:text-foreground",
-                    )}
-                  >
-                    {m}
-                  </button>
-                );
-              })}
-            </div>
-            <div className="mt-1 text-[11px] text-muted-foreground leading-relaxed">
-              <span className="font-semibold text-foreground">Auto</span> picks FEFO for perishables (Protein, Dairy, Vegetable, Bakery, Meal, Beverage; Fresh/Frozen) and FIFO for shelf-stable goods (Packaging, Consumables, Dry).
-              <br />
-              <span className="font-semibold text-foreground">FEFO</span> drains the lot with the earliest expiry first; <span className="font-semibold text-foreground">FIFO</span> drains the earliest-received lot.
+              {ALLOCATION_OPTIONS.map((opt) => (
+                <OptionCard
+                  key={opt.value}
+                  icon={opt.icon}
+                  title={opt.title}
+                  desc={opt.desc}
+                  active={allocationChoice === opt.value}
+                  onSelect={() => setAllocationChoice(opt.value)}
+                />
+              ))}
             </div>
           </div>
         </div>
@@ -1417,7 +2434,7 @@ type ParsedRow = {
 };
 
 const BULK_TEMPLATE_HEADERS = [
-  "code", "name", "itemType", "category", "subCategory", "uom",
+  "code", "name", "itemType", "category", "subCategory", "minorCategory", "uom",
   "reorderLevel", "thresholdPct", "office", "warehouse", "binLocation",
   "batchTracked", "allocationMethod",
 ] as const;
@@ -1425,9 +2442,9 @@ const BULK_TEMPLATE_HEADERS = [
 const TEMPLATE_CSV =
   BULK_TEMPLATE_HEADERS.join(",") + "\n" +
   [
-    "RM-RICE-PSHM,Premium Basmati Rice,Raw Material,Grains,Rice,Kg,150,20,HQ-DAC,WH-DAC-01,A1-R2-S1,true,FEFO",
-    "PK-BAG-BRN,Brown Paper Bag,Packaging,Packaging,Boxes & Trays,Pcs,500,15,HQ-DAC,WH-DAC-01,B2-R1-S3,false,FIFO",
-    "BV-JCE-MNG,Mango Juice 200ml,Finished Good,Beverage,Juice,Pcs,200,25,HQ-DAC,CS-DAC-01,C1-R4-S2,true,FEFO",
+    "RM-RICE-PSHM,Premium Basmati Rice,Raw Material,Grains,Dry,Bulk,Kg,150,20,HQ-DAC,WH-DAC-01,A1-R2-S1,true,FEFO",
+    "PK-BAG-BRN,Brown Paper Bag,Packaging,Packaging,Dry,Pre-Packed,Piece,500,15,HQ-DAC,WH-DAC-01,B2-R1-S3,false,FIFO",
+    "BV-JCE-MNG,Mango Juice 200ml,Finished Good,Beverage,Liquid,Ready-to-Eat,Piece,200,25,HQ-DAC,CS-DAC-01,C1-R4-S2,true,FEFO",
   ].join("\n");
 
 function parseCsv(text: string): Array<Record<string, string>> {
@@ -1456,6 +2473,9 @@ function validateRow(
   const itemTypeRaw = (raw.itemType ?? "").trim();
   const category = (raw.category ?? "").trim();
   const subCategory = (raw.subCategory ?? "").trim();
+  // Free-form by design (the Item Profile DDL grows from what is in use), so it
+  // is taken as given rather than checked against a master list.
+  const minorCategory = (raw.minorCategory ?? "").trim();
   const uom = (raw.uom ?? "").trim();
   const reorderRaw = (raw.reorderLevel ?? "0").trim();
   const thresholdRaw = (raw.thresholdPct ?? "20").trim();
@@ -1544,6 +2564,7 @@ function validateRow(
       itemType: itemType as ItemRow["itemType"],
       category,
       subCategory,
+      minorCategory: minorCategory || undefined,
       uom: uom || ITEM_UOMS[0],
       status: "Active",
       reorderLevel: reorder,

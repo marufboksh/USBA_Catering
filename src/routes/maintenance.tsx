@@ -1,4 +1,3 @@
-import { createFileRoute } from "@tanstack/react-router";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { DataTable, type Column } from "@/components/common/DataTable";
 import { RowActions } from "@/components/common/RowActions";
@@ -7,15 +6,14 @@ import { Button } from "@/components/ui/button";
 import { Wrench, Plus } from "lucide-react";
 import { assets } from "@/lib/sample-data";
 import { KpiCard } from "@/components/common/KpiCard";
-
-export const Route = createFileRoute("/maintenance")({
-  head: () => ({ meta: [{ title: "Maintenance & Assets" }] }),
-  component: Maintenance,
-});
+import { usePersistedState } from "@/lib/use-persisted-state";
+import { rowEditors } from "@/lib/row-editors";
 
 type A = (typeof assets)[number];
 
-function Maintenance() {
+export default function Maintenance() {
+  const [rows, setRows] = usePersistedState<A[]>("maintenance-assets", assets);
+  const editors = rowEditors(setRows);
   const cols: Column<A>[] = [
     { key: "id", header: "Asset #" },
     { key: "name", header: "Name" },
@@ -40,10 +38,18 @@ function Maintenance() {
       </div>
       <DataTable
         title="assets"
-        data={assets}
+        data={rows}
         columns={cols}
         searchKeys={["id", "name", "type", "location", "status"]}
-        actions={(r) => <RowActions row={r} actions={["view", "edit", "assign", "track", "delete"]} />}
+        actions={(r) => (
+          <RowActions
+            row={r}
+            actions={["view", "edit", "assign", "track", "delete"]}
+            onSave={editors.onSave}
+            onDelete={editors.onDelete}
+          />
+        )}
+        selectable={false}
       />
     </>
   );

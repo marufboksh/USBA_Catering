@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { useRouterState } from "@tanstack/react-router";
+import { useLocation } from "react-router-dom";
 import { toast } from "sonner";
 
 const STORAGE_KEY = "arrival-flash";
@@ -39,6 +39,21 @@ export function flagArrival(payload: ArrivalPayload) {
 }
 
 /**
+ * Read the stashed arrival row ids WITHOUT consuming them, so a destination page
+ * can react before the flash runs — e.g. jump its (paginated) table to the page
+ * holding the first target row so `useArrivalFlash` can then find and flash it.
+ */
+export function peekArrivalRows(): string[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = sessionStorage.getItem(STORAGE_ROWS_KEY);
+    return raw ? raw.split("|").filter(Boolean) : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
  * Drop-in hook for destination pages. Reads the stashed arrival target from
  * sessionStorage, finds `[data-arrival-id="<id>"]`, scrolls it into view, and
  * flashes a green ring for ~2.5s. If row ids were also stashed, flashes each
@@ -46,7 +61,7 @@ export function flagArrival(payload: ArrivalPayload) {
  * Re-runs whenever the pathname changes.
  */
 export function useArrivalFlash() {
-  const pathname = useRouterState({ select: (s) => s.location.pathname });
+  const { pathname } = useLocation();
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -62,10 +77,31 @@ export function useArrivalFlash() {
     if (!target && rowIds.length === 0) return;
     // eslint-disable-next-line no-console
     console.log("[arrival-flash] reading on", pathname, "→ target:", target, "rows:", rowIds.length);
-    sessionStorage.removeItem(STORAGE_KEY);
-    sessionStorage.removeItem(STORAGE_ROWS_KEY);
+
+    // IMPORTANT: do NOT consume the stashed payload synchronously here. Under
+    // React StrictMode (dev) the effect runs → cleans up → runs again; consuming
+    // up-front leaves the second pass with nothing, while the first pass's retry
+    // timers are cleared by the cleanup. A row that only renders after a deep-link
+    // page jump (e.g. the "Delayed Flights" KPI → ORD-3410) would then never get
+    // flashed. Consume once we've actually flashed everything we can (or at the
+    // final cleanup as a fallback) so a manual refresh still won't re-trigger it.
+    let consumed = false;
+    const consume = () => {
+      if (consumed) return;
+      consumed = true;
+      try {
+        sessionStorage.removeItem(STORAGE_KEY);
+        sessionStorage.removeItem(STORAGE_ROWS_KEY);
+      } catch {
+        /* sessionStorage unavailable — ignore */
+      }
+    };
 
     // ── Container flash ────────────────────────────────────────────────────
+    // When specific rows are targeted, the per-row amber tint is the focused
+    // cue — flashing the whole section green on top of it is visual noise, so we
+    // detect the container (for the toast fallback / consume check) but only
+    // paint + scroll it when no rows were requested.
     let foundContainer: HTMLElement | null = null;
     const flashContainer = (): HTMLElement | null => {
       if (!target) return null;
@@ -73,11 +109,12 @@ export function useArrivalFlash() {
       if (!el) return null;
       if (el === foundContainer) return el;
       foundContainer = el;
-      el.classList.remove("arrival-flash");
-      void el.offsetWidth;
-      el.classList.add("arrival-flash");
-      // Only scroll to container if no specific rows were requested.
-      if (rowIds.length === 0) el.scrollIntoView({ behavior: "smooth", block: "center" });
+      if (rowIds.length === 0) {
+        el.classList.remove("arrival-flash");
+        void el.offsetWidth;
+        el.classList.add("arrival-flash");
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
       return el;
     };
 
@@ -103,21 +140,30 @@ export function useArrivalFlash() {
       return count;
     };
 
-    // First attempt synchronously, then retry up to ~1.5s in case the list
-    // renders lazily.
-    const initialContainer = flashContainer();
-    const initialRows = flashRows();
+    // Consume the stashed payload only once everything we can flash has been
+    // flashed (container found + every requested row that exists on the page).
+    const consumeIfDone = () => {
+      const containerDone = !target || !!foundContainer;
+      const rowsDone = rowIds.length === 0 || flashedRows.size >= rowIds.length;
+      if (containerDone && rowsDone) consume();
+    };
 
-    // Toast fallback so the user always gets a visible cue even if the
-    // target element renders later or is somehow missing.
-    if (!initialContainer && initialRows === 0) {
-      toast.success(`Linked from dashboard → ${target ?? "rows"}`, { duration: 2500 });
-    } else if (rowIds.length > 0 && initialRows < rowIds.length) {
-      // Show how many rows we found vs requested (helps when paginated).
-      // Suppress for trivial counts.
-      if (rowIds.length >= 3) {
-        toast.success(`Highlighted ${initialRows} of ${rowIds.length} ${rowIds.length === 1 ? "row" : "rows"}.`, { duration: 2000 });
-      }
+    // First attempt synchronously, then retry up to ~1.5s in case the list
+    // renders lazily (e.g. after a deep-link pagination jump).
+    flashContainer();
+    const initialRows = flashRows();
+    consumeIfDone();
+
+    // Row-count cue: only when this page holds SOME (but not all) of the
+    // requested rows — e.g. the rest are on another pagination page. We
+    // deliberately do NOT toast when nothing matched: a stale or cross-page
+    // arrival payload (target not on this page) would otherwise announce itself
+    // on an unrelated page — e.g. "Linked from dashboard → qc-issues" popping up
+    // on Production Order. The visual flash (green ring / amber row tint) is the
+    // real cue, and late-rendering targets are still flashed by the retries
+    // below without any toast.
+    if (rowIds.length >= 3 && initialRows > 0 && initialRows < rowIds.length) {
+      toast.success(`Highlighted ${initialRows} of ${rowIds.length} rows.`, { duration: 2000 });
     }
 
     const retries: ReturnType<typeof setTimeout>[] = [];
@@ -125,13 +171,18 @@ export function useArrivalFlash() {
       retries.push(setTimeout(() => {
         flashContainer();
         flashRows();
+        consumeIfDone();
       }, delay));
     });
 
+    // Long enough for the full row-flash animation (4s) to finish even when the
+    // row is found late (retries run up to 1.4s after mount). The animation ends
+    // transparent, so the extra tail is invisible.
     const cleanup = setTimeout(() => {
+      consume(); // fallback: never leave a stale payload if a target never rendered
       foundContainer?.classList.remove("arrival-flash");
       flashedRows.forEach((el) => el.classList.remove("arrival-row-flash"));
-    }, 4200);
+    }, 5600);
 
     return () => {
       retries.forEach((t) => clearTimeout(t));

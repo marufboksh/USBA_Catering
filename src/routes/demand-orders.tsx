@@ -1,33 +1,88 @@
-import { createFileRoute, useNavigate } from "@tanstack/react-router";
+import { useNavigate } from "react-router-dom";
 import { useState, useMemo } from "react";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { DataTable, type Column } from "@/components/common/DataTable";
+import { ReviewStatusCell } from "@/components/common/ReviewStatusCell";
 import { StatusBadge } from "@/components/common/StatusBadge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
-  Plus, FileText, Clock, Send, ShoppingCart, AlertTriangle,
-  CheckCircle2, ArrowUpRight, PackageCheck, Trash2, Eye,
+  Plus, FileText, Clock, Send, AlertTriangle,
+  CheckCircle2, XCircle, ArrowUpRight, PackageCheck, Trash2,
+  ShieldCheck, Eye, X, ChevronDown,
 } from "lucide-react";
-import { inventory, vendors } from "@/lib/sample-data";
+import { cn } from "@/lib/utils";
+import { inventory } from "@/lib/sample-data";
+import { getItemStock } from "@/lib/inventory-stock";
+import { roundQty } from "@/lib/num";
 import { KpiCard } from "@/components/common/KpiCard";
 import { toast } from "sonner";
 import {
   Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
-import { useWorkflow, type WfDemandRequest, type WfDemandItem, type WfTransferNote } from "@/lib/workflow-store";
+import {
+  useWorkflow,
+  type WfDemandRequest, type WfDemandItem,
+} from "@/lib/workflow-store";
 import { useRole } from "@/lib/roles";
 import { LocationPicker, LocationFilter, LocationCell } from "@/components/common/LocationPicker";
-
-export const Route = createFileRoute("/demand-orders")({
-  head: () => ({ meta: [{ title: "Demand Requests" }] }),
-  component: DemandOrders,
-});
+import { usePersistedState } from "@/lib/use-persisted-state";
+import {
+  FULFILL_PLAN_KEY, PROCUREMENT_METHODS, allocationFor, allocationTotal,
+  stageDirectReceive, stageRequisition, type FulfillmentPlan,
+} from "@/lib/fulfillment-plan";
 
 const KITCHEN_SECTIONS = ["Hot Kitchen", "Cold Kitchen", "Veg Section", "Special Meal", "Bakery", "Packaging"];
+
+/**
+ * The demand's source reference(s).
+ *
+ * A demand raised off a bulk production run carries one production-order id per
+ * order it covers, comma-joined — a 53-order run printed 53 ids as a paragraph
+ * that buried the requester, the date and every item below it. The count is what
+ * a reader actually needs ("this covers 53 runs"); the ids matter only when
+ * someone is chasing a specific one, so they stay one click away rather than
+ * always on screen.
+ *
+ * A single reference ("DR-9002", "BS-203 Menu Plan") renders exactly as before.
+ */
+function DemandReference({ reference }: { reference: string }) {
+  const [open, setOpen] = useState(false);
+  const refs = (reference ?? "").split(",").map((r) => r.trim()).filter(Boolean);
+
+  if (refs.length <= 1) {
+    return <strong className="text-foreground">{reference || "—"}</strong>;
+  }
+  return (
+    <>
+      <strong className="text-foreground font-mono">{refs[0]}</strong>
+      <button
+        type="button"
+        onClick={() => setOpen((o) => !o)}
+        aria-expanded={open}
+        className="ml-1.5 inline-flex items-center gap-0.5 rounded-full border border-border bg-background px-1.5 py-0.5 text-[10px] font-semibold text-muted-foreground hover:border-primary/40 hover:text-primary transition-colors align-middle"
+      >
+        {open ? "Hide" : `+${refs.length - 1} more`}
+        <ChevronDown className={cn("h-2.5 w-2.5 transition-transform", open && "rotate-180")} />
+      </button>
+      {open && (
+        <div className="mt-1.5 max-h-32 overflow-y-auto rounded-md border border-border bg-background p-2">
+          <div className="flex flex-wrap gap-1">
+            {refs.map((r) => (
+              <span key={r} className="rounded border border-border bg-muted/50 px-1.5 py-0.5 font-mono text-[10px] text-foreground">
+                {r}
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
 
 const REQUESTERS = [
   "S. Ahmed",
@@ -43,18 +98,20 @@ const REQUESTERS = [
 const selectCls =
   "w-full mt-1 h-9 rounded-md border border-input bg-background px-3 text-sm shadow-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
 
-function DemandOrders() {
+export default function DemandOrders() {
   const { role } = useRole();
   const wf = useWorkflow();
   const {
-    demands, addDemands, updateDemandStatus,
-    addRequisition, transferNotes,
+    demands, addDemands,
   } = wf;
   const navigate = useNavigate();
 
   const [selectedRequest, setSelectedRequest] = useState<WfDemandRequest | null>(null);
   const [needsPurchase, setNeedsPurchase] = useState<Record<string, boolean>>({});
-  const [viewTn, setViewTn] = useState<WfTransferNote | null>(null);
+  // Fulfilment plan (methods + qty per shortfall item) chosen at approval.
+  const [fulfillPlan] = usePersistedState<FulfillmentPlan>(FULFILL_PLAN_KEY, {});
+  // Which shortfall rows are ticked for a procurement action.
+  const [selectedShortfall, setSelectedShortfall] = useState<Set<string>>(new Set());
   const [newOpen, setNewOpen] = useState(false);
   const [newBy, setNewBy] = useState("");
   const [newNote, setNewNote] = useState("");
@@ -66,6 +123,21 @@ function DemandOrders() {
   const [filterOffice, setFilterOffice] = useState("");
   const [filterWarehouse, setFilterWarehouse] = useState("");
 
+  // Always show the freshest copy of the selected request — workflow-store
+  // updates (status / TN linkages / approval audit) reach the dialog via this
+  // lookup rather than the snapshot held in `selectedRequest`.
+  const activeDemand = useMemo(
+    () => (selectedRequest ? demands.find((d) => d.id === selectedRequest.id) ?? selectedRequest : null),
+    [demands, selectedRequest],
+  );
+
+  // Open a demand in the read-only review dialog.
+  const openDemand = (row: WfDemandRequest) => {
+    setSelectedRequest(row);
+    setNeedsPurchase({});
+    setSelectedShortfall(new Set());
+  };
+
   const filteredDemands = demands.filter((d) => {
     if (filterOffice && d.officeId !== filterOffice) return false;
     if (filterWarehouse && d.warehouseId !== filterWarehouse) return false;
@@ -73,12 +145,25 @@ function DemandOrders() {
   });
 
   // Derived counts
+  const pendingApproval = useMemo(() => demands.filter(r => r.status === "Pending Approval").length, [demands]);
   const pending = useMemo(() => demands.filter(r => r.status === "Pending Store Review").length, [demands]);
   const escalated = useMemo(() => demands.filter(r => r.status === "Escalated to Supply Chain").length, [demands]);
   const fulfilled = useMemo(() => demands.filter(r => r.status === "Fulfilled").length, [demands]);
 
   const requestCols: Column<WfDemandRequest>[] = [
-    { key: "id", header: "Request #" },
+    {
+      key: "id", header: "Request #",
+      render: (r) => (
+        <div className="flex items-center gap-1.5">
+          <span>{r.id}</span>
+          {r.reCook && (
+            <span className="inline-flex items-center rounded-full border border-rose-300 bg-rose-50 px-1.5 py-0.5 text-[10px] font-semibold text-rose-700">
+              Re-Cook
+            </span>
+          )}
+        </div>
+      ),
+    },
     { key: "requestedBy", header: "Requested By" },
     {
       key: "officeId" as keyof WfDemandRequest, header: "Office / Warehouse",
@@ -86,39 +171,36 @@ function DemandOrders() {
     },
     { key: "role", header: "From" },
     { key: "date", header: "Date" },
-    { key: "status", header: "Status", render: (r) => <StatusBadge status={r.status} /> },
+    {
+      key: "status", header: "Status",
+      render: (r) => {
+        // Collapse the full lifecycle into the three approval-state labels.
+        // Granular post-approval states (Pending Store Review, Partially
+        // Available, Escalated to Supply Chain, etc.) all show as "Approved"
+        // here; the dialog still surfaces the full status for follow-up.
+        const label =
+          r.status === "Pending Approval" ? "Pending Approval"
+          : r.status === "Rejected"      ? "Rejected"
+          : "Approved";
+        return (
+          <ReviewStatusCell category="Demand Request" refId={r.id}>
+            <StatusBadge status={label} />
+          </ReviewStatusCell>
+        );
+      },
+    },
     { key: "items", header: "Items", render: (r) => r.items.length },
   ];
+
+  // Approval (and rejection) of Pending-Approval demands is centralised on
+  // /approval-management. This page is read-only for the approval step — once
+  // a demand has been approved there, the store-review actions below kick in.
 
   // ── Step 2a: Fulfill from Store → route to Item Issue with this demand ─────
   const fulfillFromStore = () => {
     if (!selectedRequest) return;
-    navigate({ to: "/item-issue", search: { demand: selectedRequest.id } });
+    navigate("/item-issue");
   };
-
-  // ── Step 2b: Escalate to Supply Chain → auto-create Requisition ─────────────
-  const escalateToSupplyChain = () => {
-    if (!selectedRequest) return;
-    const flaggedItems = selectedRequest.items.filter(item => needsPurchase[item.id]);
-    if (flaggedItems.length === 0) return;
-    const reqId = `REQ-${Date.now().toString().slice(-5)}`;
-    addRequisition({
-      id: reqId,
-      reference: selectedRequest.id,
-      requestedBy: role,
-      source: "Store",
-      date: new Date().toLocaleString(),
-      status: "Pending Accounts",
-      items: flaggedItems.length,
-      note: `Escalated from kitchen demand ${selectedRequest.id} — store stock insufficient. Items flagged for purchase.`,
-      demandRef: selectedRequest.id,
-      demandItems: flaggedItems,
-    });
-    updateDemandStatus(selectedRequest.id, "Escalated to Supply Chain");
-    setSelectedRequest(prev => prev ? { ...prev, status: "Escalated to Supply Chain" } : prev);
-    toast.success(`Demand ${selectedRequest.id} escalated → Requisition ${reqId} created in Supply Chain.`);
-  };
-
 
   // ── New Demand dialog ────────────────────────────────────────────────────────
   const addItemLine = () => {
@@ -129,7 +211,7 @@ function DemandOrders() {
     if (!qty || qty <= 0) { toast.error("Quantity must be greater than zero."); return; }
     setNewItems(prev => [
       ...prev,
-      { id: inv.id, name: inv.name, type: inv.category, qty, uom: inv.uom },
+      { id: inv.id, name: inv.name, qty, uom: inv.uom },
     ]);
     setNewItemId("");
     setNewItemQty("");
@@ -156,7 +238,7 @@ function DemandOrders() {
       requestedBy: newBy.trim(),
       role: "Store Executive",
       date: new Date().toLocaleString(),
-      status: "Pending Store Review",
+      status: "Pending Approval",
       items: newItems,
       note: newNote.trim() || "Internal item requisition raised from store.",
       source: "Store",
@@ -181,8 +263,9 @@ function DemandOrders() {
         }
       />
 
-      <div className="grid grid-cols-1 sm:grid-cols-4 gap-4 mb-6">
+      <div className="grid grid-cols-1 sm:grid-cols-5 gap-4 mb-6">
         <KpiCard label="Total Requests" value={demands.length} icon={FileText} tone="navy" />
+        <KpiCard label="Pending Approval" value={pendingApproval} icon={ShieldCheck} tone="warning" />
         <KpiCard label="Pending Review" value={pending} icon={Clock} tone="warning" />
         <KpiCard label="Escalated to Supply Chain" value={escalated} icon={ArrowUpRight} tone="red" />
         <KpiCard label="Fulfilled" value={fulfilled} icon={PackageCheck} tone="success" />
@@ -198,360 +281,327 @@ function DemandOrders() {
               onChange={(n) => { setFilterOffice(n.officeId); setFilterWarehouse(n.warehouseId); }}
             />
           </div>
-          <div className="grid grid-cols-1 xl:grid-cols-[1.2fr_0.8fr] gap-6">
-            {/* Table */}
-            <div>
-              <DataTable
-                title="demand-requests"
-                data={filteredDemands}
-                columns={requestCols}
-                searchKeys={["id", "reference", "requestedBy", "role", "status"]}
-                actions={(row) => (
-                  <Button
-                    size="sm"
-                    onClick={() => { setSelectedRequest(row); setNeedsPurchase({}); }}
-                    disabled={
-                      row.status === "Escalated to Supply Chain" ||
-                      row.status === "Fulfilled"
-                    }
+          <DataTable
+            title="demand-requests"
+            data={filteredDemands}
+            columns={requestCols}
+            searchKeys={["id", "reference", "requestedBy", "role", "status"]}
+            selectable={false}
+            actions={(row) => (
+              <Button
+                size="sm"
+                variant="ghost"
+                className="h-7 px-2"
+                onClick={() => openDemand(row)}
+                disabled={row.status === "Fulfilled" || row.status === "Rejected"}
+                aria-label={`${row.status === "Pending Approval" ? "View" : "Review"} ${row.id}`}
+                title={row.status === "Pending Approval" ? "View" : "Review"}
+              >
+                <Eye className="h-4 w-4" />
+              </Button>
+            )}
+          />
+
+          {/* Review Dialog — opens when a demand is selected */}
+          <Dialog
+            open={!!activeDemand}
+            onOpenChange={(open) => {
+              if (!open) { setSelectedRequest(null); setNeedsPurchase({}); setSelectedShortfall(new Set()); }
+            }}
+          >
+            <DialogContent className="max-w-3xl max-h-[90vh] overflow-hidden flex flex-col p-0 gap-0">
+              <DialogHeader className="px-5 py-4 border-b border-border">
+                <DialogTitle className="flex items-center justify-between gap-3">
+                  <span className="flex items-center gap-2">
+                    Demand Request — {activeDemand?.id}
+                    {activeDemand?.reCook && (
+                      <span className="inline-flex items-center rounded-full border border-rose-300 bg-rose-50 px-2 py-0.5 text-[11px] font-semibold text-rose-700">
+                        Re-Cook
+                      </span>
+                    )}
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="Close"
+                    onClick={() => { setSelectedRequest(null); setNeedsPurchase({}); setSelectedShortfall(new Set()); }}
+                    className="shrink-0 rounded-md p-1 text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                   >
-                    Review
-                  </Button>
-                )}
-              />
-            </div>
-
-            {/* Review Panel */}
-            <div className="space-y-4">
-              {selectedRequest ? (
-                <Card className="border border-border">
-                  {/* Header */}
-                  <div className="px-4 pt-4 pb-3 border-b border-border">
-                    <div className="flex items-center justify-between mb-1">
-                      <h3 className="text-base font-semibold">Request — {selectedRequest.id}</h3>
-                      <StatusBadge status={selectedRequest.status} />
-                    </div>
-                    <div className="text-xs text-muted-foreground">
-                      Ref: <strong>{selectedRequest.reference}</strong> · By <strong>{selectedRequest.requestedBy}</strong> ({selectedRequest.role}) · {selectedRequest.date}
-                    </div>
-                    {selectedRequest.note && (
-                      <div className="mt-2 text-xs text-muted-foreground bg-muted/60 rounded px-2 py-1.5">
-                        {selectedRequest.note}
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Item analysis */}
-                  <div className="px-4 pt-3 pb-1">
-                    <div className="grid grid-cols-[1fr_80px_80px_80px_32px] gap-2 text-[10px] font-bold uppercase tracking-wider text-muted-foreground mb-1">
-                      <span>Item</span>
-                      <span className="text-center">In Stock</span>
-                      <span className="text-center">Required</span>
-                      <span className="text-center">Shortfall</span>
-                      <div className="flex justify-center items-center">
-                        <input
-                          type="checkbox"
-                          title="Select all for escalation"
-                          checked={selectedRequest.items.length > 0 && selectedRequest.items.every(i => needsPurchase[i.id])}
-                          onChange={() => {
-                            const allFlagged = selectedRequest.items.every(i => needsPurchase[i.id]);
-                            if (allFlagged) {
-                              setNeedsPurchase({});
-                            } else {
-                              setNeedsPurchase(Object.fromEntries(selectedRequest.items.map(i => [i.id, true])));
-                            }
-                          }}
-                          className="h-4 w-4 accent-amber-500 cursor-pointer"
-                        />
-                      </div>
-                    </div>
-
-                    {selectedRequest.items.length > 0 ? (
-                      <div className="space-y-2 pb-3">
-                        {selectedRequest.items.map(item => {
-                          const inv = inventory.find(i => i.id === item.id);
-                          const currentStock = inv?.stock ?? 0;
-                          const shortfall = item.qty - currentStock;
-                          const insufficient = shortfall > 0;
-                          const flagged = needsPurchase[item.id] ?? false;
-                          return (
-                            <div
-                              key={item.id}
-                              className={`rounded-lg border p-3 ${flagged ? "border-amber-400 bg-amber-50" : insufficient ? "border-red-200 bg-red-50/50" : "border-border bg-muted/40"}`}
-                            >
-                              <div className="grid grid-cols-[1fr_80px_80px_80px_32px] gap-2 items-center">
-                                <div>
-                                  <div className="font-semibold text-sm">{item.name}</div>
-                                  <div className="text-[11px] text-muted-foreground">{item.type}</div>
-                                </div>
-                                <div className="text-center">
-                                  <span className={`text-sm font-semibold ${insufficient ? "text-red-600" : "text-green-700"}`}>{currentStock}</span>
-                                  <div className="text-[10px] text-muted-foreground">{item.uom}</div>
-                                </div>
-                                <div className="text-center">
-                                  <span className="text-sm font-semibold">{item.qty}</span>
-                                  <div className="text-[10px] text-muted-foreground">{item.uom}</div>
-                                </div>
-                                <div className="text-center">
-                                  {insufficient ? (
-                                    <>
-                                      <span className="text-sm font-bold text-red-600">−{shortfall}</span>
-                                      <div className="text-[10px] text-red-500">{item.uom} short</div>
-                                    </>
-                                  ) : (
-                                    <>
-                                      <span className="text-sm font-bold text-green-600">OK</span>
-                                      <div className="text-[10px] text-green-600">sufficient</div>
-                                    </>
-                                  )}
-                                </div>
-                                <div className="flex justify-center">
-                                  <input
-                                    type="checkbox"
-                                    title="Mark as purchase required"
-                                    checked={flagged}
-                                    onChange={(e) => setNeedsPurchase(prev => ({ ...prev, [item.id]: e.target.checked }))}
-                                    className="h-4 w-4 accent-amber-500 cursor-pointer"
-                                  />
-                                </div>
-                              </div>
-                              {insufficient && (
-                                <div className="mt-2 flex items-center gap-1.5 text-[11px] text-red-600">
-                                  <AlertTriangle className="h-3 w-3 shrink-0" />
-                                  Stock insufficient — {shortfall} {item.uom} must be procured
-                                </div>
-                              )}
-                              {flagged && (
-                                <div className="mt-1.5 flex items-center gap-1.5 text-[11px] text-amber-700 font-medium">
-                                  <ShoppingCart className="h-3 w-3 shrink-0" />
-                                  Flagged for purchase — will be escalated to Supply Chain
-                                </div>
-                              )}
-                            </div>
-                          );
-                        })}
-                      </div>
-                    ) : (
-                      <p className="text-sm text-muted-foreground py-3">No items attached to this request.</p>
-                    )}
-
-                    {/* Legend */}
-                    <div className="flex items-center gap-3 text-[10px] text-muted-foreground pb-1">
-                      <span className="flex items-center gap-1"><span className="inline-block w-2 h-2 rounded-sm bg-amber-400" /> Purchase flagged</span>
-                      <span className="flex items-center gap-1"><span className="inline-block w-2 h-2 rounded-sm bg-red-200" /> Insufficient</span>
-                      <span className="flex items-center gap-1"><span className="inline-block w-2 h-2 rounded-sm bg-muted border border-border" /> Sufficient</span>
-                    </div>
-                  </div>
-
-                  {/* Action footer */}
-                  <div className="px-4 pb-4 pt-2 border-t border-border space-y-2">
-                    {selectedRequest.status === "Pending Store Review" || selectedRequest.status === "Partially Available" ? (
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <Button
-                          className="bg-green-600 hover:bg-green-700 text-white"
-                          onClick={fulfillFromStore}
-                        >
-                          <CheckCircle2 className="h-4 w-4 mr-1.5" />
-                          Fulfill from Store
-                        </Button>
-                        {Object.values(needsPurchase).some(Boolean) && (
-                          <>
-                            <Button
-                              className="bg-amber-500 hover:bg-amber-600 text-white"
-                              onClick={escalateToSupplyChain}
-                            >
-                              <ArrowUpRight className="h-4 w-4 mr-1.5" />
-                              Escalate to Supply Chain
-                            </Button>
-                            <span className="text-xs text-muted-foreground">
-                              {Object.values(needsPurchase).filter(Boolean).length} item(s) flagged
-                            </span>
-                          </>
-                        )}
-                      </div>
-                    ) : selectedRequest.status === "Partially Issued" ? (
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <div className="flex items-center gap-2 text-xs text-amber-700 font-medium">
-                          <PackageCheck className="h-3.5 w-3.5" />
-                          Partially issued — some items still pending
-                        </div>
-                        <Button
-                          className="bg-green-600 hover:bg-green-700 text-white"
-                          onClick={fulfillFromStore}
-                        >
-                          <CheckCircle2 className="h-4 w-4 mr-1.5" />
-                          Continue Issuing
-                        </Button>
-                      </div>
-                    ) : selectedRequest.status === "Partially Fulfilled" ? (
-                      <div className="space-y-2">
-                        <div className="flex items-center gap-2 text-xs text-blue-700 font-medium">
-                          <PackageCheck className="h-3.5 w-3.5" />
-                          Partially fulfilled — items issued from store; remaining escalated to supply chain.
-                        </div>
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <Button
-                            className="bg-green-600 hover:bg-green-700 text-white"
-                            onClick={fulfillFromStore}
-                          >
-                            <CheckCircle2 className="h-4 w-4 mr-1.5" />
-                            Fulfill from Store
-                          </Button>
-                          {Object.values(needsPurchase).some(Boolean) && (
-                            <>
-                              <Button
-                                className="bg-amber-500 hover:bg-amber-600 text-white"
-                                onClick={escalateToSupplyChain}
-                              >
-                                <ArrowUpRight className="h-4 w-4 mr-1.5" />
-                                Escalate to Supply Chain
-                              </Button>
-                              <span className="text-xs text-muted-foreground">
-                                {Object.values(needsPurchase).filter(Boolean).length} item(s) flagged
-                              </span>
-                            </>
-                          )}
-                        </div>
-                      </div>
-                    ) : selectedRequest.status === "Escalated to Supply Chain" ? (
-                      <div className="space-y-2">
-                        <div className="flex items-center gap-2 text-xs text-amber-700 font-medium">
-                          <Send className="h-3.5 w-3.5" />
-                          Escalated — Requisition created in Supply Chain. Awaiting PO and GRN.
-                        </div>
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <Button
-                            className="bg-green-600 hover:bg-green-700 text-white"
-                            onClick={fulfillFromStore}
-                          >
-                            <CheckCircle2 className="h-4 w-4 mr-1.5" />
-                            Fulfill from Store
-                          </Button>
-                        </div>
-                      </div>
-                    ) : selectedRequest.status === "Fulfilled" ? (
-                      <div className="flex items-center gap-2 text-xs text-green-700 font-medium">
-                        <CheckCircle2 className="h-3.5 w-3.5" /> Fulfilled — all items issued
-                      </div>
-                    ) : null}
-                  </div>
-                </Card>
-              ) : (
-                <div className="rounded-xl border border-border p-6 bg-muted/80 text-sm text-muted-foreground">
-                  Select a demand request to review item details and take action.
-                </div>
-              )}
-
-              {/* Transfer Notes history for selected request */}
-              {selectedRequest && transferNotes.filter(t => t.demandRef === selectedRequest.id).length > 0 && (
-                <Card>
-                  <CardHeader className="pb-2">
-                    <CardTitle className="text-sm">Transfer Notes</CardTitle>
-                  </CardHeader>
-                  <CardContent className="space-y-2">
-                    {transferNotes.filter(t => t.demandRef === selectedRequest.id).map(tn => (
-                      <div key={tn.id} className="rounded-lg border border-border p-3 bg-muted/40">
-                        <div className="flex items-center justify-between">
-                          <span className="font-medium text-sm">{tn.id}</span>
-                          <div className="flex items-center gap-2">
-                            <Button size="sm" variant="outline" className="h-7 px-2 text-xs" onClick={() => setViewTn(tn)}>
-                              <Eye className="h-3.5 w-3.5 mr-1" /> View
-                            </Button>
-                            <StatusBadge status={tn.status} />
-                          </div>
-                        </div>
-                        <div className="text-xs text-muted-foreground mt-1">
-                          Store → {tn.to} · Issued by {tn.issuedBy} · {tn.date}
-                        </div>
-                      </div>
-                    ))}
-                  </CardContent>
-                </Card>
-              )}
-            </div>
-          </div>
-        </CardContent>
-      </Card>
-
-      {/* View Transfer Note Dialog */}
-      {viewTn && (() => {
-        const demand = demands.find(d => d.id === viewTn.demandRef);
-        const tnItemIds = new Set(viewTn.items.map(i => i.id));
-        const escalatedItems = demand?.items.filter(i => !tnItemIds.has(i.id)) ?? [];
-        return (
-          <Dialog open onOpenChange={(open) => { if (!open) setViewTn(null); }}>
-            <DialogContent className="max-w-lg">
-              <DialogHeader>
-                <DialogTitle>Transfer Note — {viewTn.id}</DialogTitle>
+                    <X className="h-4 w-4" />
+                  </button>
+                </DialogTitle>
               </DialogHeader>
-              <div className="space-y-4 py-1">
-                {/* Summary note */}
-                <div className="rounded-md bg-muted/60 border border-border px-3 py-2 text-[11px] text-muted-foreground">
-                  <span className="font-semibold text-green-700">{viewTn.items.length} item{viewTn.items.length !== 1 ? "s" : ""}</span> fulfilled from store
-                  {escalatedItems.length > 0 && (
-                    <> · <span className="font-semibold text-amber-700">{escalatedItems.length} item{escalatedItems.length !== 1 ? "s" : ""}</span> forwarded to supply chain</>
-                  )}
-                  {" "}· Issued by <span className="font-medium">{viewTn.issuedBy}</span> on {viewTn.date}
-                </div>
 
-                <div>
-                  <div className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground mb-2">
-                    Items Issued from Store (In Stock)
+              <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
+              {activeDemand && (
+                <>
+                  {/* Metadata */}
+                  <div className="rounded-md border border-border bg-muted/40 px-3 py-2.5 text-xs space-y-1">
+                    {/* Who and when stay on their own line: they used to trail a
+                        reference list long enough to push them out of sight. */}
+                    <div className="text-muted-foreground">
+                      Ref: <DemandReference reference={activeDemand.reference} />
+                    </div>
+                    <div className="text-muted-foreground">
+                      By <strong className="text-foreground">{activeDemand.requestedBy}</strong> ({activeDemand.role})
+                      {" · "}{activeDemand.date}
+                    </div>
+                    {activeDemand.autoFulfill && (
+                      <div className="flex items-center gap-1.5 text-primary font-medium">
+                        <ShieldCheck className="h-3 w-3" />
+                        Auto-fulfill on approval — Issue (in-stock) + PR (shortfalls) will be created automatically.
+                      </div>
+                    )}
+                    {activeDemand.approvedBy && (
+                      <div className="flex items-center gap-1.5 text-success">
+                        <CheckCircle2 className="h-3 w-3" />
+                        Approved by <strong>{activeDemand.approvedBy}</strong> · {activeDemand.approvedAt}
+                      </div>
+                    )}
+                    {activeDemand.rejectedBy && (
+                      <div className="flex items-center gap-1.5 text-destructive">
+                        <XCircle className="h-3 w-3" />
+                        Rejected by <strong>{activeDemand.rejectedBy}</strong> · {activeDemand.rejectedAt}
+                        {activeDemand.rejectionReason && <span> — {activeDemand.rejectionReason}</span>}
+                      </div>
+                    )}
                   </div>
-                  <div className="space-y-1.5">
-                    {viewTn.items.map(item => {
-                      const inv = inventory.find(i => i.id === item.id);
-                      return (
-                        <div key={item.id} className="flex items-center justify-between rounded-md border border-green-200 bg-green-50 px-3 py-2">
-                          <div>
-                            <div className="text-sm font-medium">{item.name}</div>
-                            <div className="text-[11px] text-muted-foreground">Current stock: {inv?.stock ?? "—"} {item.uom}</div>
-                            <div className="text-[10px] text-green-700 mt-0.5">Fulfilled from store · {viewTn.id}</div>
-                          </div>
-                          <div className="text-right">
-                            <div className="text-sm font-semibold text-green-700">{item.qty} {item.uom}</div>
-                            <div className="text-[10px] text-green-600">issued</div>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-                {escalatedItems.length > 0 && (
+
+                  {/* Item analysis — read-only split view */}
                   <div>
-                    <div className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground mb-2">
-                      Forwarded to Supply Chain
-                    </div>
-                    <div className="space-y-1.5">
-                      {escalatedItems.map(item => {
-                        const inv = inventory.find(i => i.id === item.id);
-                        const currentStock = inv?.stock ?? 0;
-                        const shortfall = item.qty - currentStock;
-                        return (
-                          <div key={item.id} className="flex items-center justify-between rounded-md border border-amber-200 bg-amber-50 px-3 py-2">
-                            <div>
-                              <div className="text-sm font-medium">{item.name}</div>
-                              <div className="text-[11px] text-muted-foreground">Current stock: {currentStock} {item.uom}</div>
-                              <div className="text-[10px] text-amber-700 mt-0.5">Purchase requisition raised · Awaiting supply chain</div>
+                    {activeDemand.items.length === 0 ? (
+                      <p className="text-sm text-muted-foreground py-3">No items attached to this request.</p>
+                    ) : (() => {
+                      const taggedItems = activeDemand.items.map((item) => {
+                        // Actual on-hand stock summed across every warehouse the
+                        // item is held in (not just its primary warehouse).
+                        const currentStock = getItemStock(item.id || item.name);
+                        // roundQty clears binary FP artefacts (e.g. 12.0999999…).
+                        const shortfall = roundQty(item.qty - currentStock);
+                        return { ...item, currentStock, shortfall, insufficient: shortfall > 0 };
+                      });
+                      const sufficientItems = taggedItems.filter((it) => !it.insufficient);
+                      const shortfallItems  = taggedItems.filter((it) => it.insufficient);
+                      return (
+                        <>
+                          {sufficientItems.length > 0 && (
+                            <div className="mb-4">
+                              <div className="flex items-center gap-1.5 mb-2">
+                                <CheckCircle2 className="h-3 w-3 text-green-600" />
+                                <span className="text-[10px] uppercase tracking-wider text-muted-foreground font-medium">
+                                  Sufficient Items ({sufficientItems.length})
+                                </span>
+                              </div>
+                              <div className="grid grid-cols-[1fr_80px_80px_80px] gap-2 px-3 mb-1.5 text-[10px] uppercase tracking-wider text-muted-foreground font-medium">
+                                <div>Item</div>
+                                <div className="text-center">In Stock</div>
+                                <div className="text-center">Required</div>
+                                <div className="text-center">Status</div>
+                              </div>
+                              <div className="space-y-2">
+                                {sufficientItems.map((item) => (
+                                  <div key={item.id} className="rounded-lg border border-green-200 bg-green-50/50 p-3">
+                                    <div className="grid grid-cols-[1fr_80px_80px_80px] gap-2 items-center">
+                                      <div>
+                                        <div className="font-semibold text-sm">{item.name}</div>
+                                      </div>
+                                      <div className="text-center">
+                                        <span className="text-sm font-semibold text-green-700">{item.currentStock}</span>
+                                        <div className="text-[10px] text-muted-foreground">{item.uom}</div>
+                                      </div>
+                                      <div className="text-center">
+                                        <span className="text-sm font-semibold">{item.qty}</span>
+                                        <div className="text-[10px] text-muted-foreground">{item.uom}</div>
+                                      </div>
+                                      <div className="text-center">
+                                        <span className="text-sm font-bold text-green-600">OK</span>
+                                        <div className="text-[10px] text-green-600">sufficient</div>
+                                      </div>
+                                    </div>
+                                  </div>
+                                ))}
+                              </div>
                             </div>
-                            <div className="text-right">
-                              <div className="text-sm font-semibold text-amber-700">−{shortfall} {item.uom}</div>
-                              <div className="text-[10px] text-amber-600">short · escalated</div>
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
+                          )}
+                          {shortfallItems.length > 0 && (() => {
+                            const cols =
+                              "grid grid-cols-[28px_84px_minmax(90px,1fr)_40px_64px_64px_60px_minmax(120px,1fr)] gap-2 px-3 items-center";
+                            const savedPlan = fulfillPlan[activeDemand.id] ?? {};
+                            const canProcure = activeDemand.status !== "Pending Approval" && activeDemand.status !== "Rejected";
+                            // Only items with an approved allocation are actionable / selectable.
+                            const plannedIds = shortfallItems
+                              .filter((it) => allocationTotal(savedPlan[it.id]?.allocations) > 0)
+                              .map((it) => it.id);
+                            const hasPlan = plannedIds.length > 0;
+                            const allSelected = plannedIds.length > 0 && plannedIds.every((id) => selectedShortfall.has(id));
+                            const toggleAll = (on: boolean) => setSelectedShortfall(on ? new Set(plannedIds) : new Set());
+                            const toggleRow = (id: string, on: boolean) =>
+                              setSelectedShortfall((prev) => {
+                                const next = new Set(prev);
+                                if (on) next.add(id); else next.delete(id);
+                                return next;
+                              });
+                            // Lines per method for the SELECTED rows, from the approved allocation.
+                            const linesFor = (key: string) =>
+                              shortfallItems
+                                .filter((it) => selectedShortfall.has(it.id))
+                                .map((it) => ({ id: it.id, name: it.name, uom: it.uom, qty: allocationFor(savedPlan[it.id], key) }))
+                                .filter((l) => l.qty > 0);
+                            const directLines = linesFor("direct");
+                            const reqLines = linesFor("requisition");
+                            const selectedCount = plannedIds.filter((id) => selectedShortfall.has(id)).length;
+                            const runDirect = () => {
+                              const to = stageDirectReceive(activeDemand, directLines);
+                              if (to) { setSelectedRequest(null); setSelectedShortfall(new Set()); navigate(to); }
+                            };
+                            const runReq = () => {
+                              const to = stageRequisition(activeDemand, role, reqLines);
+                              if (to) { setSelectedRequest(null); setSelectedShortfall(new Set()); navigate(to); }
+                            };
+                            return (
+                              <div>
+                                <div className="flex items-center gap-1.5 mb-2">
+                                  <AlertTriangle className="h-3 w-3 text-destructive" />
+                                  <span className="text-[10px] uppercase tracking-wider text-muted-foreground font-medium">
+                                    Shortfall Items ({shortfallItems.length})
+                                  </span>
+                                </div>
+                                <div className="rounded-lg border border-red-200 overflow-x-auto">
+                                  <div className="min-w-[640px]">
+                                    <div className={`${cols} py-2 bg-red-50 border-b border-red-200 text-[10px] uppercase tracking-wider text-red-700/80 font-medium`}>
+                                      <div className="flex items-center justify-center">
+                                        {canProcure && (
+                                          <Checkbox
+                                            checked={allSelected}
+                                            disabled={!hasPlan}
+                                            onCheckedChange={(v) => toggleAll(v === true)}
+                                            aria-label="Select all shortfall items"
+                                          />
+                                        )}
+                                      </div>
+                                      <div>Code</div>
+                                      <div>Item</div>
+                                      <div>UoM</div>
+                                      <div className="text-right">Required</div>
+                                      <div className="text-right">Stock</div>
+                                      <div className="text-right">Short</div>
+                                      <div>Method</div>
+                                    </div>
+                                    {shortfallItems.map((item) => {
+                                      const alloc = savedPlan[item.id]?.allocations ?? {};
+                                      const active = PROCUREMENT_METHODS.filter((m) => (alloc[m.key] ?? 0) > 0);
+                                      const planned = active.length > 0;
+                                      const checked = planned && selectedShortfall.has(item.id);
+                                      return (
+                                      <div
+                                        key={item.id}
+                                        className={`${cols} py-2 border-b border-red-100 last:border-b-0 bg-red-50/30 ${canProcure && planned && !checked ? "opacity-70" : ""}`}
+                                      >
+                                        <div className="flex items-center justify-center">
+                                          {canProcure && (
+                                            <Checkbox
+                                              checked={checked}
+                                              disabled={!planned}
+                                              onCheckedChange={(v) => toggleRow(item.id, v === true)}
+                                              aria-label={`Select ${item.name}`}
+                                            />
+                                          )}
+                                        </div>
+                                        <div className="text-xs font-mono text-muted-foreground truncate" title={item.id}>{item.id}</div>
+                                        <div className="text-sm font-medium truncate" title={item.name}>{item.name}</div>
+                                        <div className="text-xs text-muted-foreground">{item.uom}</div>
+                                        <div className="text-right text-sm font-semibold tabular-nums">{item.qty}</div>
+                                        <div className="text-right text-sm tabular-nums text-muted-foreground">{item.currentStock}</div>
+                                        <div className="text-right text-sm font-semibold tabular-nums text-red-600">{item.shortfall}</div>
+                                        <div className="flex flex-wrap gap-1">
+                                          {planned ? (
+                                            active.map((m) => (
+                                              <span key={m.key} className={`inline-block whitespace-nowrap rounded px-1.5 py-0.5 text-[11px] font-medium ${m.soft} ${m.text}`}>
+                                                {m.short} {alloc[m.key]}
+                                              </span>
+                                            ))
+                                          ) : (
+                                            <span className="text-[11px] text-muted-foreground">
+                                              {canProcure ? "Not set" : "Pending approval"}
+                                            </span>
+                                          )}
+                                        </div>
+                                      </div>
+                                      );
+                                    })}
+                                  </div>
+                                </div>
+
+                                {canProcure && hasPlan && (
+                                  <div className="mt-2 flex flex-wrap items-center justify-end gap-2">
+                                    <span className="mr-auto text-[11px] text-muted-foreground">
+                                      {selectedCount === 0
+                                        ? "Select items, then run their approved method."
+                                        : `${selectedCount} of ${plannedIds.length} item${plannedIds.length === 1 ? "" : "s"} selected.`}
+                                    </span>
+                                    <Button size="sm" variant="outline" className="h-8" onClick={runDirect} disabled={directLines.length === 0}>
+                                      <PackageCheck className="h-3.5 w-3.5 mr-1.5" /> Direct Receive ({directLines.length})
+                                    </Button>
+                                    <Button size="sm" className="h-8" onClick={runReq} disabled={reqLines.length === 0}>
+                                      <Plus className="h-3.5 w-3.5 mr-1.5" /> Create Requisition ({reqLines.length})
+                                    </Button>
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })()}
+                        </>
+                      );
+                    })()}
                   </div>
-                )}
+
+                </>
+              )}
               </div>
-              <DialogFooter>
-                <Button variant="outline" onClick={() => setViewTn(null)}>Close</Button>
-              </DialogFooter>
+
+              {/* Action footer */}
+              {activeDemand && (
+                <DialogFooter className="px-5 py-3 border-t border-border bg-muted/20 flex-wrap gap-2">
+                  {activeDemand.status === "Pending Approval" ? (
+                    <div className="flex items-center gap-2 text-xs text-amber-700 font-medium">
+                      <ShieldCheck className="h-3.5 w-3.5" />
+                      Awaiting approval
+                    </div>
+                  ) : activeDemand.status === "Pending Store Review" || activeDemand.status === "Partially Available" ? (
+                    <div className="flex items-center gap-2 text-xs text-green-700 font-medium">
+                      <CheckCircle2 className="h-3.5 w-3.5" />
+                      Approved
+                    </div>
+                  ) : activeDemand.status === "Partially Issued" ? (
+                    <div className="flex items-center gap-2 text-xs text-amber-700 font-medium">
+                      <PackageCheck className="h-3.5 w-3.5" />
+                      Partially issued — some items still pending
+                    </div>
+                  ) : activeDemand.status === "Partially Fulfilled" ? (
+                    <div className="flex items-center gap-2 text-xs text-blue-700 font-medium">
+                      <PackageCheck className="h-3.5 w-3.5" />
+                      Items issued; remaining escalated to supply chain
+                    </div>
+                  ) : activeDemand.status === "Escalated to Supply Chain" ? (
+                    <div className="flex items-center gap-2 text-xs text-amber-700 font-medium">
+                      <Send className="h-3.5 w-3.5" />
+                      Escalated — Requisition awaiting PO and GRN
+                    </div>
+                  ) : activeDemand.status === "Fulfilled" ? (
+                    <div className="flex items-center gap-2 text-xs text-green-700 font-medium">
+                      <CheckCircle2 className="h-3.5 w-3.5" /> Fulfilled — all items issued
+                    </div>
+                  ) : activeDemand.status === "Rejected" ? (
+                    <div className="flex items-center gap-2 text-xs text-destructive font-medium">
+                      <XCircle className="h-3.5 w-3.5" /> Rejected — no further action
+                    </div>
+                  ) : null}
+                </DialogFooter>
+              )}
             </DialogContent>
           </Dialog>
-        );
-      })()}
+
+        </CardContent>
+      </Card>
 
       {/* New Demand Dialog */}
       <Dialog
@@ -649,7 +699,6 @@ function DemandOrders() {
                           <td className="px-3 py-2">{i + 1}</td>
                           <td className="px-3 py-2">
                             <div className="font-medium">{it.name}</div>
-                            <div className="text-[11px] text-muted-foreground">{it.type}</div>
                           </td>
                           <td className="px-3 py-2 text-right tabular-nums">
                             {it.qty} <span className="text-[11px] text-muted-foreground">{it.uom}</span>

@@ -1,5 +1,6 @@
-import { createFileRoute } from "@tanstack/react-router";
-import { useState } from "react";
+import { useState, useMemo } from "react";
+import { usePersistedState } from "@/lib/use-persisted-state";
+import { getEquipmentAssets, setEquipmentAssetStatus } from "@/lib/equipment-assets";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { KpiCard } from "@/components/common/KpiCard";
 import { Button } from "@/components/ui/button";
@@ -16,24 +17,19 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import {
-  equipmentReturns as SEED_RETURNS, equipmentAssets,
+  equipmentReturns as SEED_RETURNS,
   type EquipmentReturn,
 } from "@/lib/sample-data";
 import { cn } from "@/lib/utils";
-
-export const Route = createFileRoute("/equipment-returns")({
-  head: () => ({ meta: [{ title: "Equipment Returns" }] }),
-  component: EquipmentReturnsPage,
-});
 
 const CONDITIONS: EquipmentReturn["condition"][] = ["Good", "Minor Issue", "Damaged"];
 
 const selectCls =
   "w-full mt-1 h-9 rounded-md border border-input bg-background px-3 text-sm shadow-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
 
-function EquipmentReturnsPage() {
+export default function EquipmentReturnsPage() {
   const [view, setView] = useState<"list" | "create">("list");
-  const [returns, setReturns] = useState<EquipmentReturn[]>(SEED_RETURNS);
+  const [returns, setReturns] = usePersistedState<EquipmentReturn[]>("equipment-returns", SEED_RETURNS);
 
   const nextId = `ER-${String(7000 + returns.length + 1).padStart(4, "0")}`;
 
@@ -140,7 +136,10 @@ function ReturnCreate({ nextId, onSave }: { nextId: string; onSave: (r: Equipmen
   const [condition, setCondition] = useState<EquipmentReturn["condition"]>("Good");
   const [remarks, setRemarks] = useState("");
 
-  const selectedAsset = equipmentAssets.find((a) => a.id === assetId);
+  // Live register (read once on mount) so the picker lists current assets, not
+  // the static seed.
+  const assets = useMemo(() => getEquipmentAssets(), []);
+  const selectedAsset = assets.find((a) => a.id === assetId);
 
   const save = () => {
     if (!flight.trim()) { toast.error("Flight number is required."); return; }
@@ -156,6 +155,12 @@ function ReturnCreate({ nextId, onSave }: { nextId: string; onSave: (r: Equipmen
       condition,
       remarks: remarks.trim() || undefined,
     });
+    // Reconcile the register: a damaged return takes the asset out of service;
+    // a good/minor return puts it back in service at the store.
+    setEquipmentAssetStatus(
+      selectedAsset.id,
+      condition === "Damaged" ? "Damaged" : "In Service",
+    );
     toast.success(`${nextId} logged · ${selectedAsset.name} returned in ${condition} condition.`);
   };
 
@@ -188,7 +193,7 @@ function ReturnCreate({ nextId, onSave }: { nextId: string; onSave: (r: Equipmen
             <Label className="text-xs uppercase tracking-wider text-muted-foreground">Asset *</Label>
             <select value={assetId} onChange={(e) => setAssetId(e.target.value)} className={selectCls}>
               <option value="">Select asset…</option>
-              {equipmentAssets.map((a) => (
+              {assets.map((a) => (
                 <option key={a.id} value={a.id}>{a.name} ({a.id})</option>
               ))}
             </select>

@@ -1,33 +1,43 @@
-import { createFileRoute, useNavigate } from "@tanstack/react-router";
-import { useState, useSyncExternalStore } from "react";
+import { useNavigate } from "react-router-dom";
+import { useState, useSyncExternalStore, useMemo, useEffect } from "react";
+import { usePersistedState } from "@/lib/use-persisted-state";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { DataTable, type Column } from "@/components/common/DataTable";
 import { StatusBadge } from "@/components/common/StatusBadge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Boxes, AlertTriangle, Eye, Pencil, FileText } from "lucide-react";
+import { Boxes, AlertTriangle, Eye, FileText, CalendarDays, Layers, Lock } from "lucide-react";
+import { Select as AntSelect, Button as AntButton } from "antd";
+import { AppstoreOutlined, TagsOutlined, CloseOutlined, ProfileOutlined } from "@ant-design/icons";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import {
   inventory, inventoryValue, nearExpiryCount,
-  getAllocationMethod, setAllocationMethod, resolveMasterForInventory,
-  isBatchTrackedForInventory,
+  getAllocationMethod,
+  isBatchTrackedForInventory, findItemProfileFor,
   subscribeAllocationMethod, getAllocationVersion,
-  type BatchLot, type AllocationMethod,
+  equipmentAssets as EQP_SEED,
+  consumableItems as CONSUMABLE_SEED,
+  type BatchLot, type AllocationMethod, type EquipmentAsset, type ConsumableItem,
 } from "@/lib/sample-data";
 import { KpiCard } from "@/components/common/KpiCard";
+import { getItemStockByWarehouse } from "@/lib/inventory-stock";
 import { useRole } from "@/lib/roles";
-import { LocationPicker, LocationFilter, LocationCell } from "@/components/common/LocationPicker";
+import {
+  LocationPicker, LocationFilter, LocationCell, officeName, warehouseName,
+} from "@/components/common/LocationPicker";
 import {
   Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter,
 } from "@/components/ui/dialog";
-import { useArrivalFlash } from "@/lib/arrival-flash";
-
-export const Route = createFileRoute("/inventory")({
-  head: () => ({ meta: [{ title: "Stock Overview" }] }),
-  component: Inventory,
-});
+import { useArrivalFlash, peekArrivalRows } from "@/lib/arrival-flash";
+import { useWorkflow, type StockDelta } from "@/lib/workflow-store";
+import { getStockAdjustments, blockedOf, lotIsBlocked } from "@/lib/stock-adjustments";
+import { roundQty, fmtQty } from "@/lib/num";
+import { getItemProfiles, displayAltUom, splitQtyByAlt } from "@/lib/item-profiles";
+import type { UomOption } from "@/lib/sample-data";
+import { buildItemLedger, itemMovementTotals, itemLedgerSummary, type LedgerSources, type LedgerRange, type RawMovement } from "@/lib/stock-ledger";
+import { weightedAvg, poUnitPrice, blendedOutCost, movingAverage } from "@/lib/item-cost";
 
 type BaseItem = (typeof inventory)[number];
 type Item = BaseItem & {
@@ -37,11 +47,29 @@ type Item = BaseItem & {
   lastEditedTime?: string;
   officeId?: string;
   warehouseId?: string;
+  itemType?: string;
+  subCategory?: string;
 };
+
+// Display item-code prefixes by item type. The internal `id` (INV-####) stays
+// the join key for transfers/adjustments/GRNs/allocation; this only changes the
+// human-facing Code shown in the report.
+const CODE_PREFIX: Record<string, string> = {
+  "Finished Good": "FG",
+  "Semi-Finished Good": "SFG",
+  "Raw Material": "RM",
+  "Packaging": "PKG",
+  "Consumable": "CON",
+};
+// Unprofiled kitchen-store items are raw materials in practice, so default to RM.
+const codePrefixFor = (itemType?: string) => CODE_PREFIX[itemType ?? ""] ?? "RM";
 
 const CATEGORIES = ["Grains", "Protein", "Beverage", "Dairy", "Vegetable", "Oil", "Misc"];
 const UOM_OPTIONS = ["Kg", "Litre", "Bottle", "Unit", "Pcs", "Box", "Pack"];
 const STORAGE_OPTIONS = ["Dry", "Cold", "Frozen"];
+
+// Sort helper for filter option lists.
+const sortStr = (a: string, b: string) => a.localeCompare(b);
 
 function computeStatus(
   stock: number,
@@ -83,15 +111,71 @@ const emptyForm: FormState = {
 
 const SELECT_CLS = "w-full mt-1 rounded-md border border-input bg-background px-3 py-2 text-sm";
 
-function Inventory() {
+export default function Inventory() {
   useArrivalFlash();
+  // If we arrived here from a deep link that targets a specific item (e.g.
+  // Receive Items → Check Stock), grab the target row id once so the table can
+  // jump to the page holding it — otherwise a paginated-away row never flashes.
+  const [arrivalRowId] = useState<string | undefined>(() => peekArrivalRows()[0]);
   // Re-render when any item's FIFO/FEFO method is toggled.
   useSyncExternalStore(subscribeAllocationMethod, getAllocationVersion, getAllocationVersion);
   const { role } = useRole();
   const navigate = useNavigate();
   // Backfill existing inventory rows with default Office + Central Warehouse
-  const [items, setItems] = useState<Item[]>(
-    inventory.map((i) => ({ ...i, officeId: "OFF-001", warehouseId: "WH-001" })),
+  const [items, setItems] = usePersistedState<Item[]>("inventory-items", () =>
+    inventory.map((i) => {
+      const profile = findItemProfileFor(i);
+      return {
+        ...i,
+        officeId: "OFF-001",
+        warehouseId: "WH-001",
+        itemType: profile?.itemType ?? "",
+        // Prefer the Item Profile's category/sub-category (authoritative taxonomy).
+        category: profile?.category ?? i.category,
+        subCategory: profile?.subCategory ?? "",
+      };
+    }),
+  );
+  const [equipmentAssets] = usePersistedState<EquipmentAsset[]>("airline-equipments-assets", EQP_SEED);
+  // Airline consumables (galley store) — read-only here so the unified Stock
+  // Overview + valuation include them. The galley Inventory / Flight Allocation
+  // / Returns pages remain the source of truth and write to this same store.
+  const [consumables] = usePersistedState<ConsumableItem[]>("airline-consumables-items", CONSUMABLE_SEED);
+  // Backfill seed items an older persisted store may lack (galley items were
+  // added to the seed later) so the Stock Overview stays complete.
+  const consumablesFull = useMemo(() => {
+    const have = new Set(consumables.map((c) => c.id));
+    const missing = CONSUMABLE_SEED.filter((c) => !have.has(c.id));
+    return missing.length ? [...consumables, ...missing] : consumables;
+  }, [consumables]);
+  // Airline consumables projected as read-only inventory rows (item type
+  // "Airline Consumable") so they roll into Stock Overview, valuation and the
+  // low/critical counts. Status mirrors the galley page: Critical < ½ reorder,
+  // Low < reorder, else OK.
+  const consumableInventoryRows = useMemo<Item[]>(() =>
+    consumablesFull.map((c) => ({
+      id: c.id,
+      name: c.name,
+      category: c.category as string,
+      uom: c.uom,
+      stock: c.stock,
+      reorder: c.reorder,
+      batch: "—",
+      expiry: "—",
+      storage: "Dry",
+      status: c.stock < c.reorder * 0.5 ? "Critical" : c.stock < c.reorder ? "Low" : "OK",
+      batches: [],
+      officeId: "OFF-001",
+      warehouseId: "WH-001",
+      itemType: "Airline Consumable",
+      threshold: 0,
+      subCategory: "",
+    })),
+    [consumablesFull],
+  );
+  const consumableStockValue = useMemo(
+    () => consumablesFull.reduce((s, c) => s + c.stock * c.unitCost, 0),
+    [consumablesFull],
   );
   const [newItemOpen, setNewItemOpen] = useState(false);
   const [editOpen, setEditOpen] = useState(false);
@@ -99,8 +183,47 @@ function Inventory() {
   const [batchOpen, setBatchOpen] = useState(false);
   const [selected, setSelected] = useState<Item | null>(null);
   const [form, setForm] = useState<FormState>(emptyForm);
+  const [adjDetailOpen, setAdjDetailOpen] = useState(false);
+  const [adjDetailItem, setAdjDetailItem] = useState<Item | null>(null);
+  const [adjDetailWastageId, setAdjDetailWastageId] = useState("");
+
+  // One-time cleanup: a registry bug used to create a NAMELESS stock row that
+  // then absorbed every posting keyed by an empty string (an unattributable
+  // pile of phantom stock). Registration and posting are now guarded against
+  // blank keys; this drops any such row an older store still carries.
+  useEffect(() => {
+    setItems((prev) => {
+      const cleaned = prev.filter((i) => (i.name ?? "").trim() !== "");
+      return cleaned.length === prev.length ? prev : cleaned;
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const [closingFlashIds, setClosingFlashIds] = useState<Set<string>>(new Set());
+  useEffect(() => {
+    try {
+      const raw = sessionStorage.getItem("wastage-stock-ref");
+      if (!raw) return;
+      const ref = JSON.parse(raw) as { wastageId: string; itemIds: string[] };
+      if (ref.itemIds.length === 0) return;
+      setClosingFlashIds(new Set(ref.itemIds));
+      setTimeout(() => setClosingFlashIds(new Set()), 3200);
+    } catch { /* ok */ }
+  }, []);
 
   const openBatches = (item: Item) => {
+    try {
+      const raw = sessionStorage.getItem("wastage-stock-ref");
+      if (raw) {
+        const ref = JSON.parse(raw) as { wastageId: string; itemIds: string[] };
+        if (ref.itemIds.includes(item.id)) {
+          setAdjDetailItem(item);
+          setAdjDetailWastageId(ref.wastageId);
+          setAdjDetailOpen(true);
+          return;
+        }
+      }
+    } catch { /* ok */ }
     setSelected(item);
     setBatchOpen(true);
   };
@@ -134,11 +257,70 @@ function Inventory() {
     } catch {
       /* sessionStorage unavailable — fall through to navigation */
     }
-    navigate({ to: "/purchase-requisition" });
+    navigate("/purchase-requisition");
     toast.success(`Pre-filling Purchase Requisition for ${item.name}.`);
   };
+  // Live link to the Item Profile master (config-item). Each Stock Overview row
+  // takes its configured taxonomy (type / category / sub-category), UoM, storage
+  // and cost from its profile, so editing the Item Profile flows through here.
+  const profileByName = useMemo(() => {
+    const m = new Map<string, ReturnType<typeof getItemProfiles>[number]>();
+    for (const p of getItemProfiles()) m.set(p.name.toLowerCase(), p);
+    return m;
+  }, []);
+  const profileFor = (i: Item) => profileByName.get(i.name.toLowerCase());
+  // Alt UOM per item — the packing unit printed beside the primary UoM and used
+  // to break the Closing Qty down ("124 (12 - 4)" = 12 full packs, 4 loose).
+  // Resolved once here so the table never re-reads the profile store per cell.
+  const altUomByName = useMemo(() => {
+    const profiles = getItemProfiles();
+    const m = new Map<string, UomOption>();
+    for (const p of profiles) {
+      const alt = displayAltUom(p.name, profiles);
+      if (alt) m.set(p.name.toLowerCase(), alt);
+    }
+    return m;
+  }, []);
+  const altUomFor = (i: Item) => altUomByName.get(i.name.toLowerCase());
+  const effType = (i: Item) => profileFor(i)?.itemType ?? i.itemType ?? "";
+  const effCategory = (i: Item) => profileFor(i)?.category ?? i.category;
+  const effSubCategory = (i: Item) => profileFor(i)?.subCategory ?? i.subCategory ?? "";
+  // Minor category has no cached copy on the row — it only ever came from the
+  // Item Profile, so the live profile is the only source.
+  const effMinorCategory = (i: Item) => profileFor(i)?.minorCategory ?? "";
+  const effUom = (i: Item) => profileFor(i)?.uom ?? i.uom;
+  const effStorage = (i: Item) => profileFor(i)?.storage ?? i.storage;
+
   const [filterOffice, setFilterOffice] = useState("");
   const [filterWarehouse, setFilterWarehouse] = useState("");
+  const [filterType, setFilterType] = useState("");
+  const [filterCategory, setFilterCategory] = useState("");
+  const [filterSubCategory, setFilterSubCategory] = useState("");
+  const [filterMinorCategory, setFilterMinorCategory] = useState("");
+  const [filterStatus, setFilterStatus] = useState("");
+  const [filterDateFrom, setFilterDateFrom] = useState("");
+  const [filterDateTo, setFilterDateTo] = useState("");
+
+  // Cascading filter options, derived from each item's live Item Profile. Item
+  // Type comes first; Category is scoped to the chosen type; Sub-category to
+  // type + category; Minor category to all three.
+  const typeOptions = Array.from(new Set(items.map(effType).filter(Boolean) as string[])).sort(sortStr);
+  const categoryOptions = Array.from(new Set(
+    items.filter((i) => !filterType || effType(i) === filterType).map(effCategory).filter(Boolean),
+  )).sort(sortStr);
+  const subCategoryOptions = Array.from(new Set(
+    items
+      .filter((i) => (!filterType || effType(i) === filterType) && (!filterCategory || effCategory(i) === filterCategory))
+      .map(effSubCategory).filter(Boolean) as string[],
+  )).sort(sortStr);
+  const minorCategoryOptions = Array.from(new Set(
+    items
+      .filter((i) =>
+        (!filterType || effType(i) === filterType) &&
+        (!filterCategory || effCategory(i) === filterCategory) &&
+        (!filterSubCategory || effSubCategory(i) === filterSubCategory))
+      .map(effMinorCategory).filter(Boolean) as string[],
+  )).sort(sortStr);
 
   const f = (field: keyof FormState, value: string) =>
     setForm((prev) => ({ ...prev, [field]: value }));
@@ -245,48 +427,360 @@ function Inventory() {
     setViewOpen(true);
   };
 
-  const lowStockCount = items.filter((i) => i.status === "Low").length;
-  const criticalCount = items.filter((i) => i.status === "Critical").length;
+  // Stock on the books that nothing may consume — produced but not yet QC-signed
+  // off, or QC-failed and awaiting disposal or re-cook.
+  const heldSummary = useMemo(() => {
+    let itemsHeld = 0;
+    let qty = 0;
+    for (const i of items) {
+      const held = blockedOf(i);
+      if (held > 0) { itemsHeld += 1; qty = roundQty(qty + held); }
+    }
+    return { items: itemsHeld, qty };
+  }, [items]);
+
+  // Unified stock-movement ledger. Every flow that touches an item feeds the
+  // In/Out columns and the per-item "Item Details" drill-down:
+  //   • Purchases   → accepted GRN lines        (workflow-store grns)
+  //   • Transfers   → issues out of the store   (workflow-store transferNotes)
+  //   • Adjustments → approved stock corrections (persisted stock-adjustments)
+  //   • Production / Dispatch → finished meals   (workflow-store stockDeltas)
+  const { stockDeltas, grns, transferNotes, wfPurchaseOrders } = useWorkflow();
+
+  // Approved consumable returns credit their reusable qty back to stock. Surface
+  // each as an IN movement so the Closing Qty drill-down shows where the restocked
+  // quantity came from (keyed by the consumable item id; only consumable rows match).
+  type ReturnApprovalLite = {
+    returnId: string; date: string; status: string; processedAt?: string;
+    lines: { itemId: string; lineType?: string; reusableQty: number }[];
+  };
+  const [returnApprovals] = usePersistedState<ReturnApprovalLite[]>("consumable-return-approvals", []);
+  const consumableRestockDeltas = useMemo<StockDelta[]>(() => {
+    const out: StockDelta[] = [];
+    for (const ra of returnApprovals) {
+      if (ra.status !== "Approved") continue;
+      for (const l of ra.lines) {
+        if ((l.lineType ?? "item") !== "item") continue;
+        const q = Number(l.reusableQty) || 0;
+        if (q <= 0) continue;
+        out.push({
+          itemId: l.itemId,
+          delta: q,
+          date: (ra.processedAt || ra.date || "").slice(0, 10) || undefined,
+          reference: `Return ${ra.returnId}`,
+          label: "Consumable Return (Restock)",
+          officeId: "OFF-001",
+          warehouseId: "WH-001",
+        });
+      }
+    }
+    return out;
+  }, [returnApprovals]);
+
+  const ledgerSources: LedgerSources = useMemo(
+    () => ({ grns, transferNotes, stockDeltas: [...stockDeltas, ...consumableRestockDeltas], adjustments: getStockAdjustments() }),
+    [grns, transferNotes, stockDeltas, consumableRestockDeltas],
+  );
+  const movementFor = (r: Item) => itemMovementTotals(r.id, r.name, ledgerSources);
+  // Optional date window applied to the In/Out/Opening/Closing columns and the
+  // Item Details ledger modal.
+  const dateRange: LedgerRange | undefined =
+    filterDateFrom || filterDateTo
+      ? { from: filterDateFrom || undefined, to: filterDateTo || undefined }
+      : undefined;
+
+  // Type-based display codes (FG-001, SFG-001, RM-001…). Numbered per type over
+  // the full item set (sorted by id) so the sequence is stable regardless of the
+  // active filter/search. Internal `id` is unchanged.
+  const codeByItemId = useMemo(() => {
+    const counters: Record<string, number> = {};
+    const map = new Map<string, string>();
+    for (const it of [...items].sort((a, b) => a.id.localeCompare(b.id))) {
+      const prefix = codePrefixFor(effType(it));
+      counters[prefix] = (counters[prefix] ?? 0) + 1;
+      map.set(it.id, `${prefix}-${String(counters[prefix]).padStart(3, "0")}`);
+    }
+    return map;
+  }, [items]);
+  const displayCode = (it: Item) => codeByItemId.get(it.id) ?? it.id;
+
+  // Equipment assets that completed the full procurement-GRN flow projected as
+  // read-only inventory rows so they appear in Stock Overview and are searchable
+  // by GRN number. Stored batch uses the GRN line-1 format so both "GRN-XXXXX"
+  // and "GRN-XXXXX-L1" searches match via the DataTable .includes() check.
+  const assetInventoryRows = useMemo<Item[]>(() =>
+    equipmentAssets
+      .filter(a => !!a.grnNumber)
+      .map(a => ({
+        id: `ASSET-${a.id}`,
+        name: a.name,
+        category: a.category as string,
+        uom: "Unit",
+        stock: 1,
+        reorder: 0,
+        batch: (a.grnNumber ?? "") + "-L1",
+        expiry: "—",
+        storage: "Dry",
+        status: "OK" as const,
+        batches: [],
+        officeId: "OFF-001",
+        warehouseId: "WH-001",
+        itemType: "Equipment",
+        threshold: 0,
+        subCategory: "",
+      })),
+    [equipmentAssets],
+  );
+
+  // Item Details ledger modal.
+  const [ledgerOpen, setLedgerOpen] = useState(false);
+  const [ledgerItem, setLedgerItem] = useState<Item | null>(null);
+  const openLedger = (item: Item) => { setLedgerItem(item); setLedgerOpen(true); };
+
+  // Most recent batch cost (fallback when an item has no weighted-average basis).
+  const recentBatchCost = (item: Item) =>
+    [...item.batches].sort((a, b) => b.receivedOn.localeCompare(a.receivedOn))[0]?.costPrice ?? 0;
+  // Item's current total stock across warehouses (mirrors the Stock cell).
+  const totalStockFor = (item: Item) =>
+    item.stock + getItemStockByWarehouse(item.name).slice(1).reduce((s, w) => s + w.stock, 0);
+
+  // Opening / In / Out / Closing for a row, scoped to the active date window.
+  const ledgerSummaryFor = (r: Item) =>
+    itemLedgerSummary(r.id, r.name, totalStockFor(r), ledgerSources, dateRange);
+
+  /**
+   * The one set of figures the whole row agrees on. Closing Qty IS the row's
+   * stock — there is no separate on-hand column — and the QC hold is expressed
+   * against it:
+   *
+   *   closing = usable + held
+   *
+   * Held is clamped to the closing balance rather than read raw off the row,
+   * because Opening/In/Out/Closing are scoped to the date window while a hold is
+   * always a live fact; unclamped, a back-dated window could print more held
+   * than the balance sitting next to it.
+   */
+  const rowFigures = (r: Item) => {
+    const { opening, inQty, outQty, closing } = ledgerSummaryFor(r);
+    const held = roundQty(Math.min(blockedOf(r), Math.max(0, closing)));
+    return { opening, inQty, outQty, closing, held, usable: roundQty(Math.max(0, closing - held)) };
+  };
+
+  /**
+   * Stock status has to be judged on what can actually be consumed. An item
+   * whose stock is entirely held for QC is not "OK" — nothing may be issued
+   * from it — so once a hold exists the status is re-derived from the usable
+   * balance. With no hold the row keeps its stored status untouched.
+   *
+   * Deliberately reads live on-hand rather than the windowed closing: a hold is
+   * a fact about the stock sitting in the store now, not about a past balance.
+   */
+  const effStatus = (r: Item): Item["status"] => {
+    const held = blockedOf(r);
+    if (held <= 0) return r.status;
+    const usable = roundQty(Math.max(0, totalStockFor(r) - held));
+    return computeStatus(usable, r.reorder, r.threshold ?? 20);
+  };
+
+  // Counts span kitchen stock + airline consumables (both roll into this report)
+  // and read the same held-aware status the table's Status column shows.
+  const statusPool = [...items, ...consumableInventoryRows];
+  const lowStockCount = statusPool.filter((i) => effStatus(i) === "Low").length;
+  const criticalCount = statusPool.filter((i) => effStatus(i) === "Critical").length;
+  const okCount = statusPool.filter((i) => effStatus(i) === "OK").length;
+
+  /**
+   * Per-item costing context for the ledger. Batch items cost issues by FIFO/
+   * FEFO drawdown (`blendedOutCost`); single items by moving weighted-average
+   * (`wac`). Purchases price at their PO line rate. Returns the opening-row cost,
+   * a per-movement cost resolver, and the closing valuation.
+   */
+  const costContextFor = (item: Item) => {
+    const isBatch = isBatchTrackedForInventory(item.id);
+    const avg = weightedAvg(item.batches.map((b) => ({ qty: b.qty, costPrice: b.costPrice })));
+    const baseCost = avg > 0 ? avg : recentBatchCost(item);
+    const closing = totalStockFor(item);
+
+    const purchases = grns.flatMap((g) =>
+      g.lines
+        .filter((l) => l.qcStatus === "Accepted" &&
+          (l.itemId === item.id || l.name.toLowerCase() === item.name.toLowerCase()))
+        .map((l) => ({ qty: l.qty, rate: poUnitPrice(g.poRef, item.id, item.name, wfPurchaseOrders) ?? baseCost })),
+    );
+    const totals = itemMovementTotals(item.id, item.name, ledgerSources);
+    const openingQty = closing - totals.inQty + totals.outQty;
+    const wac = movingAverage(openingQty, baseCost, purchases);
+
+    const unitCostFor = (m: RawMovement): number => {
+      if (m.type === "Purchase (GRN)") return poUnitPrice(m.reference, item.id, item.name, wfPurchaseOrders) ?? baseCost;
+      if (m.outQty > 0) return isBatch ? blendedOutCost(item.id, m.outQty, baseCost) : wac;
+      return isBatch ? baseCost : wac; // production / adjustment-increase IN
+    };
+    const openingCost = isBatch ? baseCost : wac;
+    const closingCost = isBatch ? baseCost : wac;
+    return { unitCostFor, openingCost, closing, closingCost, closingValue: closing * closingCost };
+  };
 
   const cols: Column<Item>[] = [
-    { key: "id", header: "Code" },
-    { key: "name", header: "Item" },
+    { key: "id", header: "Code", render: (r) => <span className="font-mono text-xs">{displayCode(r)}</span> },
+    {
+      key: "name", header: "Item",
+      render: (r) => {
+        const batched = isBatchTrackedForInventory(r.id);
+        return (
+          <div className="flex items-center gap-1.5">
+            {/* Sole entry to the stock/batch popup now that the Stock column is
+                gone — shown for single items too, where it explains the pooled
+                (lot-less) holding. */}
+            <button
+              type="button"
+              onClick={(e) => { e.stopPropagation(); openBatches(r); }}
+              title={batched ? "View batch lots" : "Single-item stock — view details"}
+              aria-label={`View stock detail for ${r.name}`}
+              className={cn(
+                "inline-flex h-5 w-5 shrink-0 items-center justify-center rounded hover:bg-primary/10",
+                batched ? "text-primary" : "text-muted-foreground",
+              )}
+            >
+              <Layers className="h-3.5 w-3.5" />
+            </button>
+            <span>{r.name}</span>
+          </div>
+        );
+      },
+    },
     {
       key: "officeId" as keyof Item, header: "Office / Warehouse",
       render: (r) => <LocationCell officeId={r.officeId} warehouseId={r.warehouseId} />,
     },
-    { key: "category", header: "Category" },
-    { key: "uom", header: "UOM" },
+    { key: "category", header: "Category", render: (r) => effCategory(r) },
     {
-      key: "stock", header: "Stock",
-      render: (r) => <StockCell item={r} onClick={() => openBatches(r)} />,
+      key: "uom", header: "UoM - Alt.UoM",
+      render: (r) => {
+        const alt = altUomFor(r);
+        return (
+          <span className="whitespace-nowrap">
+            {effUom(r)}
+            {alt && (
+              <span
+                className="text-muted-foreground"
+                title={`1 ${alt.uom} = ${fmtQty(alt.conversion)} ${effUom(r)}`}
+              >
+                {" "}- {alt.uom}
+              </span>
+            )}
+          </span>
+        );
+      },
+    },
+    {
+      key: "id" as keyof Item, header: "Opening Qty",
+      render: (r) => {
+        const { opening } = ledgerSummaryFor(r);
+        return <span className="tabular-nums font-medium">{opening.toLocaleString()}</span>;
+      },
+    },
+    {
+      key: "id" as keyof Item, header: "In Qty",
+      render: (r) => {
+        const { inQty } = ledgerSummaryFor(r);
+        if (inQty === 0) return <span className="text-muted-foreground tabular-nums">—</span>;
+        return <span className="tabular-nums font-medium text-emerald-700">+{inQty.toLocaleString()}</span>;
+      },
+    },
+    {
+      key: "id" as keyof Item, header: "Out Qty",
+      render: (r) => {
+        const { outQty } = ledgerSummaryFor(r);
+        if (outQty === 0) return <span className="text-muted-foreground tabular-nums">—</span>;
+        return <span className="tabular-nums font-medium text-rose-700">−{outQty.toLocaleString()}</span>;
+      },
+    },
+    {
+      key: "id" as keyof Item, header: "Closing Qty",
+      render: (r) => (
+        <ClosingQtyCell
+          item={r}
+          figures={rowFigures(r)}
+          alt={altUomFor(r)}
+          uom={effUom(r)}
+          flashed={closingFlashIds.has(r.id)}
+          onClick={() => openLedger(r)}
+        />
+      ),
+    },
+    // Sits directly after Closing Qty: it is the slice of that balance which
+    // nothing may consume, not a stock figure of its own.
+    {
+      key: "blockedQty" as keyof Item, header: "Held (QC)",
+      render: (r) => <BlockedCell item={r} held={rowFigures(r).held} onClick={() => openBatches(r)} />,
     },
     { key: "reorder", header: "Reorder Lvl" },
     {
       key: "id" as keyof Item,
       header: "Method",
-      render: (r) => <MethodToggle inventoryId={r.id} />,
+      render: (r) => <MethodBadge inventoryId={r.id} />,
     },
-    { key: "status", header: "Status", render: (r) => <StatusBadge status={r.status} /> },
+    { key: "status", header: "Status", render: (r) => <StatusBadge status={effStatus(r)} /> },
   ];
 
   const filteredItems = items.filter((i) => {
     if (filterOffice && i.officeId !== filterOffice) return false;
     if (filterWarehouse && i.warehouseId !== filterWarehouse) return false;
+    if (filterType && effType(i) !== filterType) return false;
+    if (filterCategory && effCategory(i) !== filterCategory) return false;
+    if (filterSubCategory && effSubCategory(i) !== filterSubCategory) return false;
+    if (filterMinorCategory && effMinorCategory(i) !== filterMinorCategory) return false;
+    if (filterStatus && effStatus(i) !== filterStatus) return false;
+    return true;
+  });
+
+  const filteredAssetRows = assetInventoryRows.filter(i => {
+    if (filterOffice && i.officeId !== filterOffice) return false;
+    if (filterWarehouse && i.warehouseId !== filterWarehouse) return false;
+    if (filterType && effType(i) !== filterType) return false;
+    if (filterCategory && effCategory(i) !== filterCategory) return false;
+    if (filterSubCategory && effSubCategory(i) !== filterSubCategory) return false;
+    if (filterMinorCategory && effMinorCategory(i) !== filterMinorCategory) return false;
+    if (filterStatus && effStatus(i) !== filterStatus) return false;
+    return true;
+  });
+
+  const filteredConsumableRows = consumableInventoryRows.filter(i => {
+    if (filterOffice && i.officeId !== filterOffice) return false;
+    if (filterWarehouse && i.warehouseId !== filterWarehouse) return false;
+    if (filterType && effType(i) !== filterType) return false;
+    if (filterCategory && effCategory(i) !== filterCategory) return false;
+    if (filterSubCategory && effSubCategory(i) !== filterSubCategory) return false;
+    if (filterMinorCategory && effMinorCategory(i) !== filterMinorCategory) return false;
+    if (filterStatus && effStatus(i) !== filterStatus) return false;
     return true;
   });
 
   return (
     <>
+      <style>{`
+        @keyframes wastage-closing-blink {
+          0%, 100% { background-color: transparent; border-radius: 4px; }
+          50% { background-color: rgb(167 243 208); border-radius: 4px; }
+        }
+      `}</style>
       <PageHeader
         title="Stock Overview"
-        subtitle="Kitchen store item master — batch tracking, reorder levels and storage status"
+        subtitle="Unified store — kitchen stock plus airline consumables (filter Item Type: Airline Consumable), with reorder levels, valuation and status"
       />
 
-      <div className="grid grid-cols-1 sm:grid-cols-5 gap-4 mb-6">
+      <div className="grid grid-cols-1 sm:grid-cols-3 lg:grid-cols-6 gap-4 mb-6">
         <KpiCard label="Total Items" value={1248} icon={Boxes} tone="navy" />
         <KpiCard label="Low Stock" value={lowStockCount} icon={AlertTriangle} tone="warning" />
         <KpiCard label="Critical" value={criticalCount} icon={AlertTriangle} tone="red" />
+        <KpiCard
+          label="Held for QC"
+          value={heldSummary.items}
+          sub={heldSummary.items > 0 ? `${heldSummary.qty.toLocaleString()} units not issuable` : "nothing held"}
+          icon={Lock}
+          tone={heldSummary.items > 0 ? "warning" : "navy"}
+        />
         <KpiCard
           label="Near Expiry (30d)"
           value={nearExpiryCount(items, 30)}
@@ -295,29 +789,137 @@ function Inventory() {
         />
         <div data-arrival-id="inv-value">
           <KpiCard
-            label="Stock Value (FEFO)"
-            value={`৳ ${Math.round(inventoryValue(items)).toLocaleString()}`}
+            label="Stock Value"
+            value={`৳ ${Math.round(inventoryValue(items) + consumableStockValue).toLocaleString()}`}
+            sub="incl. airline consumables"
             icon={Boxes}
             tone="success"
           />
         </div>
       </div>
 
-      <div className="mb-4">
+      <div className="mb-4 flex items-center gap-2 flex-wrap">
         <LocationFilter
           officeId={filterOffice}
           warehouseId={filterWarehouse}
           onChange={(n) => { setFilterOffice(n.officeId); setFilterWarehouse(n.warehouseId); }}
         />
+        <div className="inline-flex items-center gap-1.5 bg-card border border-border rounded-lg px-2 py-1 shadow-sm">
+          <ProfileOutlined style={{ color: "var(--color-muted-foreground)", fontSize: 12 }} />
+          <span className="field-label">Item Type</span>
+          <AntSelect
+            value={filterType || ""}
+            onChange={(next: string) => { setFilterType(next); setFilterCategory(""); setFilterSubCategory(""); setFilterMinorCategory(""); }}
+            size="small"
+            variant="borderless"
+            style={{ minWidth: 150 }}
+            options={[{ value: "", label: "All" }, ...typeOptions.map((t) => ({ value: t, label: t }))]}
+          />
+        </div>
+        <div className="inline-flex items-center gap-1.5 bg-card border border-border rounded-lg px-2 py-1 shadow-sm">
+          <AppstoreOutlined style={{ color: "var(--color-muted-foreground)", fontSize: 12 }} />
+          <span className="field-label">Category</span>
+          <AntSelect
+            value={filterCategory || ""}
+            onChange={(next: string) => { setFilterCategory(next); setFilterSubCategory(""); setFilterMinorCategory(""); }}
+            size="small"
+            variant="borderless"
+            disabled={categoryOptions.length === 0}
+            style={{ minWidth: 130 }}
+            options={[{ value: "", label: "All" }, ...categoryOptions.map((c) => ({ value: c, label: c }))]}
+          />
+        </div>
+        <div className="inline-flex items-center gap-1.5 bg-card border border-border rounded-lg px-2 py-1 shadow-sm">
+          <TagsOutlined style={{ color: "var(--color-muted-foreground)", fontSize: 12 }} />
+          <span className="field-label">Sub-category</span>
+          <AntSelect
+            value={filterSubCategory || ""}
+            onChange={(next: string) => { setFilterSubCategory(next); setFilterMinorCategory(""); }}
+            size="small"
+            variant="borderless"
+            disabled={subCategoryOptions.length === 0}
+            style={{ minWidth: 150 }}
+            options={[
+              { value: "", label: subCategoryOptions.length === 0 ? "—" : "All" },
+              ...subCategoryOptions.map((s) => ({ value: s, label: s })),
+            ]}
+          />
+        </div>
+        <div className="inline-flex items-center gap-1.5 bg-card border border-border rounded-lg px-2 py-1 shadow-sm">
+          <TagsOutlined style={{ color: "var(--color-muted-foreground)", fontSize: 12 }} />
+          <span className="field-label">Minor category</span>
+          <AntSelect
+            value={filterMinorCategory || ""}
+            onChange={(next: string) => setFilterMinorCategory(next)}
+            size="small"
+            variant="borderless"
+            disabled={minorCategoryOptions.length === 0}
+            style={{ minWidth: 150 }}
+            options={[
+              { value: "", label: minorCategoryOptions.length === 0 ? "—" : "All" },
+              ...minorCategoryOptions.map((m) => ({ value: m, label: m })),
+            ]}
+          />
+        </div>
+        {/* Status filter — All / OK / Low / Critical. */}
+        <div className="inline-flex items-center gap-1.5 bg-card border border-border rounded-lg px-2 py-1 shadow-sm">
+          <AlertTriangle className="h-3 w-3 text-muted-foreground" />
+          <span className="field-label">Status</span>
+          <AntSelect
+            value={filterStatus || ""}
+            onChange={(next: string) => setFilterStatus(next)}
+            size="small"
+            variant="borderless"
+            style={{ minWidth: 110 }}
+            options={[
+              { value: "", label: "All" },
+              { value: "OK", label: `OK (${okCount})` },
+              { value: "Low", label: `Low (${lowStockCount})` },
+              { value: "Critical", label: `Critical (${criticalCount})` },
+            ]}
+          />
+        </div>
+        {/* Date range — scopes the In/Out/Opening/Closing columns + ledger modal. */}
+        <div className="inline-flex items-center gap-1.5 bg-card border border-border rounded-lg px-2 py-1 shadow-sm">
+          <CalendarDays className="h-3 w-3 text-muted-foreground" />
+          <span className="field-label">Period</span>
+          <Input
+            type="date"
+            value={filterDateFrom}
+            onChange={(e) => setFilterDateFrom(e.target.value)}
+            className="h-7 w-[8.5rem] border-0 shadow-none px-1 text-xs tabular-nums focus-visible:ring-0"
+            aria-label="From date"
+          />
+          <span className="text-xs text-muted-foreground">to</span>
+          <Input
+            type="date"
+            value={filterDateTo}
+            onChange={(e) => setFilterDateTo(e.target.value)}
+            className="h-7 w-[8.5rem] border-0 shadow-none px-1 text-xs tabular-nums focus-visible:ring-0"
+            aria-label="To date"
+          />
+        </div>
+        {(filterType || filterCategory || filterSubCategory || filterMinorCategory || filterDateFrom || filterDateTo) && (
+          <AntButton
+            size="small"
+            type="text"
+            icon={<CloseOutlined />}
+            onClick={() => { setFilterType(""); setFilterCategory(""); setFilterSubCategory(""); setFilterMinorCategory(""); setFilterDateFrom(""); setFilterDateTo(""); }}
+            style={{ color: "var(--color-muted-foreground)" }}
+          >
+            Clear
+          </AntButton>
+        )}
       </div>
 
       <div data-arrival-id="inv-alerts">
       <DataTable
         title="inventory"
-        data={filteredItems}
+        data={[...filteredItems, ...filteredAssetRows, ...filteredConsumableRows]}
         columns={cols}
-        searchKeys={["name", "category", "status"]}
+        searchKeys={["name", "category", "status", "batch"]}
         selectable={false}
+        flashRowId={arrivalRowId}
         actions={(row) => (
           <div className="flex items-center gap-1">
             <Button
@@ -329,16 +931,6 @@ function Inventory() {
               title="View"
             >
               <Eye className="h-4 w-4" />
-            </Button>
-            <Button
-              size="icon"
-              variant="ghost"
-              className="h-8 w-8 text-muted-foreground hover:text-primary"
-              onClick={() => openEdit(row)}
-              aria-label={`Edit ${row.name}`}
-              title="Edit"
-            >
-              <Pencil className="h-4 w-4" />
             </Button>
             {(row.status === "Low" || row.status === "Critical") && (
               <Button
@@ -465,12 +1057,6 @@ function Inventory() {
               <Label>Expiry Date</Label>
               <Input type="date" value={form.expiry} onChange={(e) => f("expiry", e.target.value)} className="mt-1" />
             </div>
-            <div>
-              <Label>Storage</Label>
-              <select value={form.storage} onChange={(e) => f("storage", e.target.value)} className={SELECT_CLS}>
-                {STORAGE_OPTIONS.map((s) => <option key={s}>{s}</option>)}
-              </select>
-            </div>
             <LocationPicker
               officeId={form.officeId}
               warehouseId={form.warehouseId}
@@ -505,12 +1091,14 @@ function Inventory() {
               <div>
                 {(
                   [
-                    ["Code", selected.id],
-                    ["Category", selected.category],
-                    ["UOM", selected.uom],
+                    ["Code", displayCode(selected)],
+                    ["Item Type", effType(selected) || "—"],
+                    ["Category", effCategory(selected)],
+                    ["Sub-category", effSubCategory(selected) || "—"],
+                    ["UOM", effUom(selected)],
                     ["Current Stock", String(selected.stock)],
                     ["Reorder Level", String(selected.reorder)],
-                    ["Storage", selected.storage],
+                    ["Storage", effStorage(selected)],
                     ["Status", selected.status],
                   ] as [string, string][]
                 ).map(([label, value]) => (
@@ -554,6 +1142,106 @@ function Inventory() {
         </DialogContent>
       </Dialog>
 
+      {/* Item Details — full transaction ledger, opens from In/Out Qty cells */}
+      <Dialog open={ledgerOpen} onOpenChange={setLedgerOpen}>
+        <DialogContent className="max-w-6xl w-[96vw] max-h-[88vh] overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle>Item Details</DialogTitle>
+          </DialogHeader>
+          {ledgerItem && (() => {
+            const cost = costContextFor(ledgerItem);
+            const ledger = buildItemLedger(
+              ledgerItem.id, ledgerItem.name,
+              cost.closing, cost.openingCost, cost.unitCostFor,
+              ledgerSources,
+              { officeId: ledgerItem.officeId, warehouseId: ledgerItem.warehouseId },
+              dateRange,
+            );
+            // Column totals INCLUDE the opening-balance row so they foot to the
+            // closing balance: (Total In) − (Total Out) = Closing Balance.
+            const colIn = ledger.rows.reduce((s, r) => s + r.inQty, 0);
+            const colOut = ledger.rows.reduce((s, r) => s + r.outQty, 0);
+            const fmtMoney = (n: number) =>
+              n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+            return (
+              <div className="text-sm space-y-4">
+                <div className="flex flex-wrap items-center gap-x-8 gap-y-1">
+                  <span><span className="font-semibold">Item Code :</span> <span className="font-mono">{displayCode(ledgerItem)}</span></span>
+                  <span><span className="font-semibold">Item Name :</span> {ledgerItem.name}</span>
+                  <span><span className="font-semibold">Uom :</span> {ledgerItem.uom}</span>
+                </div>
+
+                <div className="border border-border rounded-md overflow-x-auto">
+                  <table className="w-full text-xs">
+                    <thead className="bg-sky-50 text-slate-700 border-b border-border">
+                      <tr>
+                        <th className="px-2.5 py-2 text-left font-semibold">Date</th>
+                        <th className="px-2.5 py-2 text-left font-semibold">Reference</th>
+                        <th className="px-2.5 py-2 text-left font-semibold">Office</th>
+                        <th className="px-2.5 py-2 text-left font-semibold">Warehouse</th>
+                        <th className="px-2.5 py-2 text-left font-semibold whitespace-nowrap">Transaction Type</th>
+                        <th className="px-2.5 py-2 text-right font-semibold whitespace-nowrap">In Qty</th>
+                        <th className="px-2.5 py-2 text-right font-semibold whitespace-nowrap">Out Qty</th>
+                        <th className="px-2.5 py-2 text-right font-semibold whitespace-nowrap">Unit Cost</th>
+                        <th className="px-2.5 py-2 text-right font-semibold whitespace-nowrap">Balance ( QTY )</th>
+                        <th className="px-2.5 py-2 text-right font-semibold whitespace-nowrap">Value ( ৳ )</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {ledger.rows.map((row, i) => (
+                        <tr key={i} className="border-b border-border/50 hover:bg-muted/20">
+                          <td className="px-2.5 py-2 tabular-nums whitespace-nowrap">{row.date}</td>
+                          <td className="px-2.5 py-2 whitespace-nowrap">{row.reference}</td>
+                          <td className="px-2.5 py-2 whitespace-nowrap text-muted-foreground">
+                            {row.officeId ? officeName(row.officeId) : ""}
+                          </td>
+                          <td className="px-2.5 py-2 whitespace-nowrap text-muted-foreground">
+                            {row.warehouseId ? warehouseName(row.warehouseId) : ""}
+                          </td>
+                          <td className="px-2.5 py-2 whitespace-nowrap">{row.type}</td>
+                          <td className="px-2.5 py-2 text-right tabular-nums text-emerald-700">
+                            {row.inQty ? row.inQty.toLocaleString() : "0.00"}
+                          </td>
+                          <td className="px-2.5 py-2 text-right tabular-nums text-rose-700">
+                            {row.outQty ? `-${row.outQty.toLocaleString()}` : "0.00"}
+                          </td>
+                          <td className="px-2.5 py-2 text-right tabular-nums text-muted-foreground">
+                            {fmtMoney(row.unitCost)}
+                          </td>
+                          <td className="px-2.5 py-2 text-right tabular-nums font-medium whitespace-nowrap">
+                            {row.balance.toLocaleString()}
+                          </td>
+                          <td className="px-2.5 py-2 text-right tabular-nums whitespace-nowrap">
+                            {fmtMoney(row.value)}
+                          </td>
+                        </tr>
+                      ))}
+                      <tr className="bg-muted/40 font-semibold border-t border-border">
+                        <td className="px-2.5 py-2 text-right" colSpan={5}>
+                          <span className="uppercase text-[10px] tracking-wider">Total</span>
+                        </td>
+                        <td className="px-2.5 py-2 text-right tabular-nums text-emerald-700">
+                          {colIn.toLocaleString()}
+                        </td>
+                        <td className="px-2.5 py-2 text-right tabular-nums text-rose-700">
+                          {colOut ? `-${colOut.toLocaleString()}` : "0.00"}
+                        </td>
+                        <td className="px-2.5 py-2 text-right uppercase text-[10px] tracking-wider whitespace-nowrap">Closing Balance</td>
+                        <td className="px-2.5 py-2 text-right tabular-nums whitespace-nowrap">{ledger.closing.toLocaleString()}</td>
+                        <td className="px-2.5 py-2 text-right tabular-nums whitespace-nowrap">{fmtMoney(ledger.closing * cost.closingCost)}</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            );
+          })()}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setLedgerOpen(false)}>Close</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
       {/* Batch Dialog — opens when the Stock cell is clicked */}
       <Dialog open={batchOpen} onOpenChange={setBatchOpen}>
         <DialogContent className="max-w-2xl max-h-[88vh] overflow-y-auto">
@@ -580,6 +1268,17 @@ function Inventory() {
                   <div className="text-sm mt-0.5 tabular-nums">{selected.reorder.toLocaleString()} {selected.uom}</div>
                 </div>
                 <div>
+                  <div className="text-[10px] uppercase tracking-wider text-muted-foreground">Held for QC</div>
+                  <div className={cn(
+                    "text-sm mt-0.5 tabular-nums",
+                    blockedOf(selected) > 0 ? "font-semibold text-amber-600" : "text-muted-foreground",
+                  )}>
+                    {blockedOf(selected) > 0
+                      ? `${blockedOf(selected).toLocaleString()} ${selected.uom}`
+                      : "—"}
+                  </div>
+                </div>
+                <div>
                   <div className="text-[10px] uppercase tracking-wider text-muted-foreground">Status</div>
                   <div className="mt-0.5"><StatusBadge status={selected.status} /></div>
                 </div>
@@ -592,14 +1291,27 @@ function Inventory() {
                   method={getAllocationMethod(selected.id)}
                 />
               ) : (
-                <div className="rounded-md border border-border bg-muted/30 px-3 py-3 text-xs text-muted-foreground">
-                  <div className="font-semibold text-foreground mb-0.5">Single Item Stock</div>
-                  This item is not batch-tracked. Stock is held as one pooled bucket of{" "}
-                  <span className="font-semibold text-foreground tabular-nums">
-                    {selected.stock.toLocaleString()} {selected.uom}
-                  </span>{" "}
-                  — no batch numbers, no expiry, no FIFO/FEFO ordering.
+                <div className="rounded-md border border-border bg-muted/30 px-3 py-3 text-xs text-muted-foreground space-y-2">
+                  <div>
+                    <div className="font-semibold text-foreground mb-0.5">Single Item Stock</div>
+                    This item is not batch-tracked. Stock is held as one pooled bucket of{" "}
+                    <span className="font-semibold text-foreground tabular-nums">
+                      {selected.stock.toLocaleString()} {selected.uom}
+                    </span>{" "}
+                    — no batch numbers, no expiry, no FIFO/FEFO ordering.
+                  </div>
+                  <QuantityHoldNote item={selected} />
                 </div>
+              )}
+
+              {/* A hold with no lot behind it can also occur on a batch-tracked
+                  item — legacy stock carrying no lots, or a producer that posted
+                  a quantity without one. The ladder has nothing to flag in that
+                  case, so the hold would otherwise go unexplained. */}
+              {isBatchTrackedForInventory(selected.id)
+                && blockedOf(selected) > 0
+                && !(selected.batches ?? []).some(lotIsBlocked) && (
+                <QuantityHoldNote item={selected} />
               )}
             </div>
           )}
@@ -608,47 +1320,186 @@ function Inventory() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      {/* Wastage Stock Impact Dialog — opens when clicking a highlighted row after Check Stock */}
+      {adjDetailOpen && adjDetailItem && (
+        <Dialog open onOpenChange={(o) => { if (!o) { setAdjDetailOpen(false); setAdjDetailItem(null); setAdjDetailWastageId(""); try { sessionStorage.removeItem("wastage-stock-ref"); } catch { /* ok */ } } }}>
+          <DialogContent className="max-w-lg max-h-[85vh] overflow-y-auto">
+            <DialogHeader>
+              <DialogTitle className="flex items-center gap-2 text-base">
+                <FileText className="h-4 w-4 text-primary" />
+                Stock Update — {adjDetailItem.name}
+              </DialogTitle>
+            </DialogHeader>
+            <div className="space-y-3 py-1">
+              <div className="text-xs text-muted-foreground">
+                Adjustments from wastage report{" "}
+                <span className="font-mono font-semibold text-primary">{adjDetailWastageId}</span>
+              </div>
+              {(() => {
+                const adjs = getStockAdjustments().filter(
+                  (a) => a.reference === adjDetailWastageId &&
+                         a.item.toLowerCase() === adjDetailItem.name.toLowerCase()
+                );
+                if (adjs.length === 0) {
+                  return (
+                    <div className="flex items-center gap-2 text-xs text-amber-600 p-3 bg-amber-50 border border-amber-200 rounded-md">
+                      <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                      No stock adjustments found for <strong>{adjDetailItem.name}</strong> under{" "}
+                      <span className="font-mono">{adjDetailWastageId}</span>.
+                    </div>
+                  );
+                }
+                return (
+                  <div className="border border-border rounded-md overflow-hidden">
+                    {adjs.map((adj, i) => (
+                      <div key={adj.id} className={`px-3 py-2.5 text-xs ${i % 2 === 0 ? "bg-muted/20" : "bg-background"} border-b border-border last:border-0`}>
+                        <div className="flex items-center justify-between mb-1">
+                          <span className="font-mono text-primary font-semibold">{adj.id}</span>
+                          <span className={`font-bold tabular-nums ${adj.adjustType === "Decrease" ? "text-red-600" : "text-emerald-600"}`}>
+                            {adj.adjustType === "Decrease" ? "−" : "+"}{adj.adjustQty} {adj.uom}
+                          </span>
+                        </div>
+                        <div className="text-muted-foreground">{adj.date} · {adj.reason}</div>
+                        {adj.remarks && <div className="text-muted-foreground italic mt-0.5">{adj.remarks}</div>}
+                      </div>
+                    ))}
+                  </div>
+                );
+              })()}
+            </div>
+            <DialogFooter>
+              <Button variant="outline" size="sm" onClick={() => { setAdjDetailOpen(false); setAdjDetailItem(null); setAdjDetailWastageId(""); try { sessionStorage.removeItem("wastage-stock-ref"); } catch { /* ok */ } }}>Close</Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      )}
     </>
   );
 }
 
+/** Fixed 2-dp quantity, the format the stock report prints balances in. */
+const qty2 = (n: number) =>
+  n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
 /**
- * Stock cell — shows the total qty as a clickable button that opens the batch
- * popup. For batch-tracked items the small caption summarises how many lots
- * are held; for Single Items it shows a quiet "single" marker.
+ * Closing Qty — the row's stock balance, and the only quantity column that
+ * carries the full picture:
+ *
+ *   124.00 (12.00 - 4.00)   ← balance, then whole Alt UOM packs and the loose
+ *                             remainder in the primary UoM
+ *   96.00 usable · 28.00 held (QC)
+ *
+ * The parenthetical only appears for items whose Item Profile configures a
+ * packing Alt UOM; the held line only when something is actually held. Clicking
+ * opens the transaction ledger that explains how the balance was reached.
  */
-function StockCell({ item, onClick }: { item: Item; onClick: () => void }) {
-  const batched = isBatchTrackedForInventory(item.id);
-  const lots = batched ? item.batches.filter((b) => b.qty > 0).length : 0;
-  const low = item.stock < item.reorder;
+function ClosingQtyCell({
+  item, figures, alt, uom, flashed, onClick,
+}: {
+  item: Item;
+  figures: { closing: number; held: number; usable: number };
+  alt: UomOption | undefined;
+  uom: string;
+  flashed: boolean;
+  onClick: () => void;
+}) {
+  const { closing, held, usable } = figures;
+  const split = alt ? splitQtyByAlt(closing, alt) : null;
+  const low = usable < item.reorder;
 
   return (
     <button
       type="button"
       onClick={onClick}
-      className="group inline-flex flex-col items-start text-left rounded-sm px-1 py-0.5 -mx-1 hover:bg-primary/5 transition-colors"
-      title={batched
-        ? `Click to see ${lots} batch lot${lots === 1 ? "" : "s"}`
-        : "Single-item stock — click for details"}
+      className="group inline-flex flex-col items-start text-left rounded-sm px-1 py-0.5 -mx-1 hover:bg-sky-50 transition-colors"
+      title={split
+        ? `${qty2(closing)} ${uom} = ${qty2(split.altQty)} ${alt!.uom} + ${qty2(split.remainder)} ${uom} — click for the transaction ledger`
+        : "Click to see the transaction ledger"}
+      style={flashed ? { animation: "wastage-closing-blink 0.75s ease-in-out 3" } : undefined}
     >
-      <span className={cn(
-        "tabular-nums font-semibold underline decoration-dotted decoration-muted-foreground/40 underline-offset-2 group-hover:decoration-primary",
-        low && "text-destructive",
-      )}>
-        {item.stock.toLocaleString()}
+      <span className="whitespace-nowrap">
+        <span className={cn(
+          "tabular-nums font-semibold underline decoration-dotted decoration-sky-300 underline-offset-2 group-hover:decoration-sky-500",
+          low ? "text-destructive" : "text-sky-700",
+        )}>
+          {qty2(closing)}
+        </span>
+        {split && (
+          <span className="ml-1 text-[11px] text-muted-foreground tabular-nums">
+            ({qty2(split.altQty)} - {qty2(split.remainder)})
+          </span>
+        )}
       </span>
-      <span className="text-[10px] text-muted-foreground -mt-0.5">
-        {batched ? `${lots} lot${lots === 1 ? "" : "s"}` : "single"}
+      {held > 0 && (
+        <span className="text-[10px] font-medium tabular-nums text-amber-600">
+          {qty2(usable)} usable · {qty2(held)} held (QC)
+        </span>
+      )}
+    </button>
+  );
+}
+
+/**
+ * The note shown when stock is held as a QUANTITY with no lot behind it — the
+ * only shape a hold can take on a single item, and the fallback shape on a
+ * batch-tracked one that has no lots to flag.
+ *
+ * It says plainly what the system cannot do, because the gap is operational, not
+ * cosmetic: nothing records which units are affected, so unless the store
+ * segregates them physically the hold is only a number on a screen.
+ */
+function QuantityHoldNote({ item }: { item: Item }) {
+  const held = blockedOf(item);
+  if (held <= 0) return null;
+  return (
+    <div className="rounded border border-amber-300 bg-amber-50 px-2.5 py-2 text-amber-900">
+      <span className="font-semibold tabular-nums">{held.toLocaleString()} {item.uom}</span>{" "}
+      of this stock is held for QC
+      {item.blockedReason ? ` (${item.blockedReason})` : ""} and cannot be issued or transferred.
+      With no lot to attach it to, the system holds a <strong>quantity, not an identity</strong> —
+      it cannot say which units are affected, so the store must segregate them physically.
+    </div>
+  );
+}
+
+/**
+ * Held-for-QC cell — the quantity on hand that nothing may consume.
+ *
+ * Batch-tracked items name the lots, because the hold sits on specific lots you
+ * can dispose or release individually. Single items can only show a number:
+ * there is no lot to point at, so the store has to segregate the goods
+ * physically. That difference is the whole practical case for batch tracking,
+ * so the cell states it rather than hiding it behind an identical figure.
+ */
+function BlockedCell({ item, held, onClick }: { item: Item; held: number; onClick: () => void }) {
+  if (held <= 0) return <span className="text-muted-foreground tabular-nums">—</span>;
+
+  const lots = (item.batches ?? []).filter(lotIsBlocked);
+  const reason = lots[0]?.blockedReason ?? item.blockedReason;
+  const detail = lots.length > 0
+    ? `${lots.length} lot${lots.length === 1 ? "" : "s"} held: ${lots.map((b) => b.batchNo).join(", ")}`
+    : "Quantity held — single item, no lot to identify. Segregate physically.";
+
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className="inline-flex flex-col items-start text-left rounded-sm px-1 py-0.5 -mx-1 hover:bg-amber-500/10 transition-colors"
+      title={`${detail}${reason ? ` — ${reason}` : ""}`}
+    >
+      <span className="tabular-nums font-semibold text-amber-600">{qty2(held)}</span>
+      <span className="text-[10px] text-muted-foreground">
+        {lots.length > 0 ? `${lots.length} lot${lots.length === 1 ? "" : "s"}` : "no lot"}
       </span>
     </button>
   );
 }
 
-function MethodToggle({ inventoryId }: { inventoryId: string }) {
-  const master = resolveMasterForInventory(inventoryId);
-  const current = getAllocationMethod(inventoryId);
+// Read-only allocation method (configured on the Item Profile). Shows the
+// active FEFO/FIFO, or N/A for single (non-batch) items.
+function MethodBadge({ inventoryId }: { inventoryId: string }) {
   const batched = isBatchTrackedForInventory(inventoryId);
-
   if (!batched) {
     return (
       <span
@@ -659,50 +1510,14 @@ function MethodToggle({ inventoryId }: { inventoryId: string }) {
       </span>
     );
   }
-
-  if (!master) {
-    return (
-      <span
-        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold border border-border bg-muted/40 text-muted-foreground"
-        title="No linked Item Profile — method cannot be customized."
-      >
-        {current}
-      </span>
-    );
-  }
-
-  const setMethod = (m: AllocationMethod) => {
-    if (m === current) return;
-    setAllocationMethod(master.id, m);
-    toast.success(`${master.name} switched to ${m}.`);
-  };
-
+  const method = getAllocationMethod(inventoryId);
   return (
-    <div
-      className="inline-flex items-center rounded-md border border-input bg-background p-0.5 shadow-sm"
-      role="group"
-      aria-label={`Allocation method for ${master.name}`}
+    <span
+      className="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-semibold border border-primary/30 bg-primary/10 text-primary"
+      title={method === "FEFO" ? "First-Expiry-First-Out" : "First-In-First-Out"}
     >
-      {(["FEFO", "FIFO"] as const).map((m) => {
-        const active = current === m;
-        return (
-          <button
-            key={m}
-            type="button"
-            onClick={() => setMethod(m)}
-            className={cn(
-              "px-2 py-0.5 text-[10px] font-semibold rounded-sm transition-colors",
-              active
-                ? "bg-primary/10 text-primary"
-                : "text-muted-foreground hover:text-foreground",
-            )}
-            title={m === "FEFO" ? "First-Expiry-First-Out" : "First-In-First-Out"}
-          >
-            {m}
-          </button>
-        );
-      })}
-    </div>
+      {method}
+    </span>
   );
 }
 
@@ -725,6 +1540,9 @@ function FefoBatchLadder({
   const cutoff30 = new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10);
   const totalQty = sorted.reduce((s, b) => s + b.qty, 0);
   const totalValue = sorted.reduce((s, b) => s + b.qty * b.costPrice, 0);
+  // Held lots stay in the total — they are on hand and still an asset — but are
+  // called out separately because allocation skips them.
+  const heldQty = sorted.reduce((s, b) => (lotIsBlocked(b) ? s + b.qty : s), 0);
   return (
     <div>
       <div className="flex items-center justify-between mb-2">
@@ -756,11 +1574,14 @@ function FefoBatchLadder({
             {sorted.map((b, i) => {
               const expired = b.expiry < today;
               const near = !expired && b.expiry <= cutoff30;
+              const held = lotIsBlocked(b);
               return (
                 <tr
                   key={b.batchNo}
                   className={
-                    expired
+                    held
+                      ? "bg-amber-50"
+                      : expired
                       ? "bg-destructive/5"
                       : near
                       ? "bg-warning/5"
@@ -768,7 +1589,17 @@ function FefoBatchLadder({
                   }
                 >
                   <td className="px-2 py-1.5 tabular-nums text-muted-foreground">{i + 1}</td>
-                  <td className="px-2 py-1.5 font-mono text-[11px]">{b.batchNo}</td>
+                  <td className="px-2 py-1.5 font-mono text-[11px]">
+                    {b.batchNo}
+                    {held && (
+                      <span
+                        className="ml-1.5 px-1 py-0.5 rounded text-[9px] font-bold uppercase tracking-wide bg-amber-500 text-white align-middle"
+                        title={b.blockedReason ?? "Held for QC — not allocatable"}
+                      >
+                        Held
+                      </span>
+                    )}
+                  </td>
                   <td className="px-2 py-1.5 tabular-nums text-muted-foreground">{b.receivedOn}</td>
                   <td className="px-2 py-1.5 tabular-nums">
                     {b.expiry}
@@ -793,13 +1624,28 @@ function FefoBatchLadder({
             })}
             <tr className="bg-muted/30 font-semibold">
               <td colSpan={4} className="px-2 py-1.5 text-right uppercase text-[10px] tracking-wider">Total</td>
-              <td className="px-2 py-1.5 text-right tabular-nums">{totalQty.toLocaleString()} {uom}</td>
+              <td className="px-2 py-1.5 text-right tabular-nums">
+                {totalQty.toLocaleString()} {uom}
+                {heldQty > 0 && (
+                  <div className="text-[10px] font-medium text-amber-600">
+                    {roundQty(totalQty - heldQty).toLocaleString()} allocatable
+                  </div>
+                )}
+              </td>
               <td />
               <td className="px-2 py-1.5 text-right tabular-nums">৳ {totalValue.toLocaleString()}</td>
             </tr>
           </tbody>
         </table>
       </div>
+      {heldQty > 0 && (
+        <p className="mt-2 text-[11px] text-amber-700">
+          {roundQty(heldQty).toLocaleString()} {uom} across{" "}
+          {sorted.filter(lotIsBlocked).length} lot
+          {sorted.filter(lotIsBlocked).length === 1 ? " is" : "s are"} held for QC — still on hand and
+          still valued, but skipped by FIFO/FEFO allocation and not issuable until released or disposed.
+        </p>
+      )}
     </div>
   );
 }

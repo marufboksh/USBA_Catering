@@ -1,5 +1,5 @@
-import { createFileRoute } from "@tanstack/react-router";
 import { useMemo, useState } from "react";
+import { usePersistedState } from "@/lib/use-persisted-state";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { KpiCard } from "@/components/common/KpiCard";
 import { Button } from "@/components/ui/button";
@@ -18,19 +18,14 @@ import {
   type ConsumableUsage,
 } from "@/lib/sample-data";
 
-export const Route = createFileRoute("/consumable-usage")({
-  head: () => ({ meta: [{ title: "Consumable Usage Tracking" }] }),
-  component: ConsumableUsagePage,
-});
-
 const CABIN_CLASSES = ["Y", "B", "F"] as const;
 
 const selectCls =
   "w-full mt-1 h-9 rounded-md border border-input bg-background px-3 text-sm shadow-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
 
-function ConsumableUsagePage() {
+export default function ConsumableUsagePage() {
   const [view, setView] = useState<"list" | "create">("list");
-  const [usage, setUsage] = useState<ConsumableUsage[]>(SEED_USAGE);
+  const [usage, setUsage] = usePersistedState<ConsumableUsage[]>("consumable-usage", SEED_USAGE);
 
   const nextId = `CU-${String(9000 + usage.length + 1).padStart(4, "0")}`;
 

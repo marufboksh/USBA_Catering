@@ -1,12 +1,11 @@
-import { createFileRoute } from "@tanstack/react-router";
 import { useState } from "react";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { Button } from "@/components/ui/button";
 import {
-  Plus, Layers, FileText, CheckCircle, Save, Trash2, ArrowLeft, Eye, Printer, Search,
+  Plus, Layers, FileText, CheckCircle, Save, Trash2, ArrowLeft, Eye, Printer, Search, Warehouse,
 } from "lucide-react";
 import {
-  billOfMaterials, itemsByType,
+  billOfMaterials, itemsByType, purchaseOrders, warehouses, offices,
   type BillOfMaterial, type BomProductionItem, type BomInputMaterial,
 } from "@/lib/sample-data";
 import { KpiCard } from "@/components/common/KpiCard";
@@ -23,11 +22,8 @@ import {
 } from "@/components/ui/dialog";
 import { toast } from "sonner";
 import { LocationPicker, LocationFilter, LocationCell } from "@/components/common/LocationPicker";
-
-export const Route = createFileRoute("/bom")({
-  head: () => ({ meta: [{ title: "Bill of Materials" }] }),
-  component: BomPage,
-});
+import { Select as AntSelect } from "antd";
+import { readItemPrices, resolveUnitPrice } from "@/lib/item-prices";
 
 const HEADER_ITEM_TYPES = ["Finished Good", "Semi-Finished Good"];
 const HEADER_CATEGORIES = ["Hot Kitchen", "Cold Kitchen", "Bakery", "Beverage"];
@@ -47,6 +43,92 @@ const MATERIAL_ITEMS = itemsByType("Raw Material", "Packaging", "Consumable")
 
 const selectCls =
   "w-full mt-1 h-9 rounded-md border border-input bg-background px-3 text-sm shadow-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50";
+
+/** Latest purchase-order unit price for an item code (most recent PO by date). */
+function latestPurchasePrice(code: string): number | undefined {
+  const key = code.trim().toLowerCase();
+  let best: { date: string; price: number } | undefined;
+  for (const po of purchaseOrders) {
+    for (const li of po.lineItems) {
+      if (li.itemId.trim().toLowerCase() === key) {
+        if (!best || po.date > best.date) best = { date: po.date, price: li.unitPrice };
+      }
+    }
+  }
+  return best?.price;
+}
+
+/** Resolve the input-material rate for a dropdown value formatted as
+ *  "CODE - Name (UOM)". Prefers the configured Price Setup rate, then falls back
+ *  to the item's latest purchase price so unpriced items still surface a rate.
+ *  Returns the rate plus where it came from, or undefined when nothing is known. */
+function rateForMaterial(matItem: string): { rate: number; source: string } | undefined {
+  if (!matItem) return undefined;
+  const sep = matItem.indexOf(" - ");
+  const code = (sep >= 0 ? matItem.slice(0, sep) : matItem).trim();
+  const name = (sep >= 0 ? matItem.slice(sep + 3) : "").replace(/\s*\([^)]*\)\s*$/, "").trim();
+
+  const setup = resolveUnitPrice(readItemPrices(), { code, name });
+  if (setup != null) return { rate: setup, source: "Price Setup" };
+
+  const po = latestPurchasePrice(code);
+  if (po != null) return { rate: po, source: "last purchase price" };
+
+  return undefined;
+}
+
+/** Styled single-select dropdown (antd) for plain string option lists — matches
+ *  the FG/SFG and Office/Warehouse pickers on this form. */
+function PlainSelect({
+  value,
+  onChange,
+  options,
+  placeholder,
+}: {
+  value: string;
+  onChange: (v: string) => void;
+  options: readonly string[];
+  placeholder: string;
+}) {
+  return (
+    <AntSelect
+      value={value || undefined}
+      onChange={(v?: string) => onChange(v ?? "")}
+      placeholder={placeholder}
+      allowClear
+      showSearch
+      optionFilterProp="label"
+      className="mt-1 w-full block h9-antd"
+      getPopupContainer={(trigger) => trigger.parentElement as HTMLElement}
+      options={options.map((o) => ({ value: o, label: o }))}
+    />
+  );
+}
+
+/** Searchable FG/SFG item picker — type to filter by code or name. */
+function FgSfgSelect({
+  value,
+  onChange,
+}: {
+  value: string;
+  onChange: (v: string) => void;
+}) {
+  return (
+    <AntSelect
+      value={value || undefined}
+      onChange={(v?: string) => onChange(v ?? "")}
+      placeholder="Search FG/SFG item…"
+      showSearch
+      allowClear
+      optionFilterProp="label"
+      className="mt-1 w-full block h9-antd"
+      // Render the dropdown inside the field container so a modal overlay
+      // doesn't clip or block the options.
+      getPopupContainer={(trigger) => trigger.parentElement as HTMLElement}
+      options={FG_SFG_ITEMS.map((i) => ({ value: i, label: i }))}
+    />
+  );
+}
 
 type LineItem = {
   id: string;
@@ -313,7 +395,7 @@ function BomDetailsDialog({
 
         <DialogFooter className="px-6 py-3 border-t border-border">
           <Button variant="outline" onClick={() => onOpenChange(false)}>
-            <span className="text-destructive uppercase tracking-wider text-xs font-semibold">Close</span>
+            <span className="uppercase tracking-wider text-xs font-semibold">Close</span>
           </Button>
           <Button onClick={onEdit}>
             <span className="uppercase tracking-wider text-xs font-semibold">Edit</span>
@@ -371,7 +453,7 @@ function BomEditForm({ row }: { row: BillOfMaterial }) {
   const [fgSfgItem, setFgSfgItem] = useState("");
   const [lotSize, setLotSize] = useState(initialLotSize);
 
-  const [matItemType, setMatItemType] = useState(MATERIAL_ITEM_TYPES[0]);
+  const [matItemType, setMatItemType] = useState("");
   const [matCategory, setMatCategory] = useState("");
   const [matSubCategory, setMatSubCategory] = useState("");
   const [matItem, setMatItem] = useState("");
@@ -459,10 +541,7 @@ function BomEditForm({ row }: { row: BillOfMaterial }) {
               <Label className="text-xs uppercase tracking-wider text-muted-foreground">
                 FG/SFG Item
               </Label>
-              <select value={fgSfgItem} onChange={(e) => setFgSfgItem(e.target.value)} className={selectCls}>
-                <option value="">Select FG/SFG Item</option>
-                {FG_SFG_ITEMS.map((i) => <option key={i} value={i}>{i}</option>)}
-              </select>
+              <FgSfgSelect value={fgSfgItem} onChange={setFgSfgItem} />
             </div>
 
             <div className="md:max-w-xs">
@@ -490,32 +569,33 @@ function BomEditForm({ row }: { row: BillOfMaterial }) {
           <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
             <div className="md:col-span-2">
               <Label className="text-xs uppercase tracking-wider text-muted-foreground">Item Type</Label>
-              <select value={matItemType} onChange={(e) => setMatItemType(e.target.value)} className={selectCls}>
-                {MATERIAL_ITEM_TYPES.map((t) => <option key={t} value={t}>{t}</option>)}
-              </select>
+              <PlainSelect value={matItemType} onChange={setMatItemType} options={MATERIAL_ITEM_TYPES} placeholder="Select" />
             </div>
 
             <div className="md:col-span-2">
               <Label className="text-xs uppercase tracking-wider text-muted-foreground">Category</Label>
-              <select value={matCategory} onChange={(e) => setMatCategory(e.target.value)} className={selectCls}>
-                <option value="">Category</option>
-                {MATERIAL_CATEGORIES.map((c) => <option key={c} value={c}>{c}</option>)}
-              </select>
+              <PlainSelect value={matCategory} onChange={setMatCategory} options={MATERIAL_CATEGORIES} placeholder="Select" />
             </div>
 
             <div className="md:col-span-2">
               <Label className="text-xs uppercase tracking-wider text-muted-foreground">Sub Category</Label>
-              <select value={matSubCategory} onChange={(e) => setMatSubCategory(e.target.value)} className={selectCls}>
-                <option value="">Sub Category</option>
-                {MATERIAL_SUB_CATEGORIES.map((s) => <option key={s} value={s}>{s}</option>)}
-              </select>
+              <PlainSelect value={matSubCategory} onChange={setMatSubCategory} options={MATERIAL_SUB_CATEGORIES} placeholder="Select" />
             </div>
 
             <div className="md:col-span-2">
               <Label className="text-xs uppercase tracking-wider text-muted-foreground">
                 Material Item <span className="text-destructive">*</span>
               </Label>
-              <select value={matItem} onChange={(e) => setMatItem(e.target.value)} className={selectCls}>
+              <select
+                value={matItem}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  setMatItem(v);
+                  const priced = rateForMaterial(v);
+                  setMatRate(priced ? String(priced.rate) : "");
+                }}
+                className={selectCls}
+              >
                 <option value="">Select item</option>
                 {MATERIAL_ITEMS.map((i) => <option key={i} value={i}>{i}</option>)}
               </select>
@@ -650,7 +730,7 @@ function BomCreate({ onSave }: { onSave?: (bom: BillOfMaterial) => void }) {
 
   const [prodLines, setProdLines] = useState<ProdLine[]>([]);
 
-  const [matItemType, setMatItemType] = useState(MATERIAL_ITEM_TYPES[0]);
+  const [matItemType, setMatItemType] = useState("");
   const [matCategory, setMatCategory] = useState("");
   const [matSubCategory, setMatSubCategory] = useState("");
   const [matItem, setMatItem] = useState("");
@@ -711,8 +791,6 @@ function BomCreate({ onSave }: { onSave?: (bom: BillOfMaterial) => void }) {
 
   const handleSave = () => {
     if (!bomName.trim()) { toast.error("BOM Name is required."); return; }
-    if (!officeId) { toast.error("Office is required."); return; }
-    if (!warehouseId) { toast.error("Warehouse is required."); return; }
     if (prodLines.length === 0) { toast.error("Add at least one production item."); return; }
     if (lines.length === 0) { toast.error("Add at least one input material."); return; }
 
@@ -736,7 +814,7 @@ function BomCreate({ onSave }: { onSave?: (bom: BillOfMaterial) => void }) {
       altUom: "",
       lotSize: lot,
       bomValue: materialTotal,
-      createdBy: "GM/Admin",
+      createdBy: "Business Analyst",
       bomType: prodLines.length > 1 ? "Multi Output" : "Single Output",
       productionItems: prodLines.map((p) => ({
         item: `${p.item} (PCS)`,
@@ -795,6 +873,7 @@ function BomCreate({ onSave }: { onSave?: (bom: BillOfMaterial) => void }) {
               officeId={officeId}
               warehouseId={warehouseId}
               onChange={(n) => { setOfficeId(n.officeId); setWarehouseId(n.warehouseId); }}
+              required={false}
             />
 
             <div>
@@ -843,14 +922,7 @@ function BomCreate({ onSave }: { onSave?: (bom: BillOfMaterial) => void }) {
               <Label className="text-xs uppercase tracking-wider text-muted-foreground">
                 FG/SFG Item
               </Label>
-              <select
-                value={fgSfgItem}
-                onChange={(e) => setFgSfgItem(e.target.value)}
-                className={selectCls}
-              >
-                <option value="">Select FG/SFG Item</option>
-                {FG_SFG_ITEMS.map((i) => <option key={i} value={i}>{i}</option>)}
-              </select>
+              <FgSfgSelect value={fgSfgItem} onChange={setFgSfgItem} />
             </div>
 
             <div className="md:max-w-xs">
@@ -948,41 +1020,21 @@ function BomCreate({ onSave }: { onSave?: (bom: BillOfMaterial) => void }) {
                   <Label className="text-xs uppercase tracking-wider text-muted-foreground">
                     Item Type
                   </Label>
-                  <select
-                    value={matItemType}
-                    onChange={(e) => setMatItemType(e.target.value)}
-                    className={selectCls}
-                  >
-                    {MATERIAL_ITEM_TYPES.map((t) => <option key={t} value={t}>{t}</option>)}
-                  </select>
+                  <PlainSelect value={matItemType} onChange={setMatItemType} options={MATERIAL_ITEM_TYPES} placeholder="Select" />
                 </div>
 
                 <div className="md:col-span-2">
                   <Label className="text-xs uppercase tracking-wider text-muted-foreground">
                     Category
                   </Label>
-                  <select
-                    value={matCategory}
-                    onChange={(e) => setMatCategory(e.target.value)}
-                    className={selectCls}
-                  >
-                    <option value="">Category</option>
-                    {MATERIAL_CATEGORIES.map((c) => <option key={c} value={c}>{c}</option>)}
-                  </select>
+                  <PlainSelect value={matCategory} onChange={setMatCategory} options={MATERIAL_CATEGORIES} placeholder="Select" />
                 </div>
 
                 <div className="md:col-span-2">
                   <Label className="text-xs uppercase tracking-wider text-muted-foreground">
                     Sub Category
                   </Label>
-                  <select
-                    value={matSubCategory}
-                    onChange={(e) => setMatSubCategory(e.target.value)}
-                    className={selectCls}
-                  >
-                    <option value="">Sub Category</option>
-                    {MATERIAL_SUB_CATEGORIES.map((s) => <option key={s} value={s}>{s}</option>)}
-                  </select>
+                  <PlainSelect value={matSubCategory} onChange={setMatSubCategory} options={MATERIAL_SUB_CATEGORIES} placeholder="Select" />
                 </div>
 
                 <div className="md:col-span-2">
@@ -991,7 +1043,12 @@ function BomCreate({ onSave }: { onSave?: (bom: BillOfMaterial) => void }) {
                   </Label>
                   <select
                     value={matItem}
-                    onChange={(e) => setMatItem(e.target.value)}
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      setMatItem(v);
+                      const priced = rateForMaterial(v);
+                      setMatRate(priced ? String(priced.rate) : "");
+                    }}
                     className={selectCls}
                   >
                     <option value="">Select item</option>
@@ -1112,7 +1169,7 @@ function BomCreate({ onSave }: { onSave?: (bom: BillOfMaterial) => void }) {
   );
 }
 
-function BomPage() {
+export default function BomPage() {
   const [boms, setBoms] = useState<BillOfMaterial[]>(billOfMaterials);
   const [view, setView] = useState<"list" | "create">("list");
   const [selected, setSelected] = useState<BillOfMaterial | null>(null);
@@ -1153,6 +1210,22 @@ function BomPage() {
   const activeCount = boms.filter((b) => b.status === "Active").length;
   const inactiveCount = boms.length - activeCount;
 
+  // ── At-a-glance breakdowns for the KPI cards ────────────────────────────────
+  // Category mix, output type, and the inactive/draft split so each card reads
+  // like the dashboard KPIs: a headline number, a stat pill, and a small
+  // two-column breakdown.
+  const draftCount     = boms.filter((b) => b.status === "Draft").length;
+  const strictInactive = boms.filter((b) => b.status === "Inactive").length;
+  const catCount       = (c: string) => boms.filter((b) => b.category === c).length;
+  const activeSingle   = boms.filter((b) => b.status === "Active" && b.bomType === "Single Output").length;
+  const activeMulti    = boms.filter((b) => b.status === "Active" && b.bomType === "Multi Output").length;
+  const activePct      = boms.length ? Math.round((activeCount / boms.length) * 100) : 0;
+
+  // Warehouse network — counts by facility type + active total, for the
+  // Warehouses KPI card.
+  const whType      = (t: string) => warehouses.filter((w) => w.type === t).length;
+  const activeWh    = warehouses.filter((w) => w.status === "Active").length;
+
   return (
     <>
       <PageHeader
@@ -1179,10 +1252,51 @@ function BomPage() {
 
       {view === "list" ? (
         <>
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-6">
-            <KpiCard label="Total BOMs" value={boms.length} icon={Layers} tone="navy" />
-            <KpiCard label="Active" value={activeCount} icon={CheckCircle} tone="success" />
-            <KpiCard label="Inactive" value={inactiveCount} icon={FileText} tone="warning" />
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
+            <KpiCard
+              label="Total BOMs" value={boms.length} icon={Layers}
+              tone="violet" variant="aurora"
+              sub={`${activeCount} active`}
+              hint="All bills of materials, by kitchen category."
+              breakdown={[
+                { label: "Hot Kitchen",  value: catCount("Hot Kitchen"),  icon: "🔥" },
+                { label: "Cold Kitchen", value: catCount("Cold Kitchen"), icon: "❄️" },
+                { label: "Bakery",       value: catCount("Bakery"),       icon: "🥐" },
+                { label: "Beverage",     value: catCount("Beverage"),     icon: "🥤" },
+              ]}
+            />
+            <KpiCard
+              label="Active" value={activeCount} icon={CheckCircle}
+              tone="green" variant="aurora"
+              sub={`${activePct}% of total`}
+              hint="Live BOMs available to production, by output type."
+              breakdown={[
+                { label: "Single Output", value: activeSingle, icon: "🍽️" },
+                { label: "Multi Output",  value: activeMulti,  icon: "🍱" },
+              ]}
+            />
+            <KpiCard
+              label="Inactive" value={inactiveCount} icon={FileText}
+              tone="amber" variant="aurora"
+              sub={`${draftCount} draft`}
+              hint="BOMs not currently in use, plus drafts in progress."
+              breakdown={[
+                { label: "Inactive", value: strictInactive, icon: "💤" },
+                { label: "Draft",    value: draftCount,     icon: "📝" },
+              ]}
+            />
+            <KpiCard
+              label="Warehouses" value={warehouses.length} icon={Warehouse}
+              tone="blue" variant="aurora"
+              sub={`${activeWh} active`}
+              hint="Facilities across the network, by type, plus offices."
+              breakdown={[
+                { label: "Warehouse",  value: whType("Warehouse"),  icon: "🏬" },
+                { label: "Cold Store", value: whType("Cold Store"), icon: "❄️" },
+                { label: "Kitchen",    value: whType("Kitchen"),    icon: "🍳" },
+                { label: "Offices",    value: offices.length,       icon: "🏢" },
+              ]}
+            />
           </div>
           <div className="mb-4">
             <LocationFilter
